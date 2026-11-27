@@ -176,6 +176,7 @@ function messageFromErrorBody(data: unknown, status: number): string {
 async function postJson(url: string, body: unknown): Promise<{ ok: true; data: unknown } | { ok: false; message: string }> {
     let response: Response
     try {
+        // Public browser calls send JSON only. Do not attach a bearer token.
         response = await fetch(url, {
             method: "POST",
             headers: { "Content-Type": "application/json" },

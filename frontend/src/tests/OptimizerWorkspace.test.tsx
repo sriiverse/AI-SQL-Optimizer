@@ -45,6 +45,24 @@ describe('AnalysisResults provenance', () => {
 })
 
 describe('OptimizerWorkspace request handling', () => {
+    it('does not send authorization or provider keys from the browser', async () => {
+        const fetchMock = vi.fn(async (_url: string, init?: RequestInit) => {
+            const headers = new Headers(init?.headers)
+            expect(headers.get('Authorization')).toBeNull()
+            expect(headers.get('X-Api-Key')).toBeNull()
+            const blob = `${String(_url)}\n${JSON.stringify(init ?? {})}`
+            expect(blob).not.toMatch(/AIza|gsk_/)
+            return jsonResponse(analysisPayload)
+        })
+        vi.stubGlobal('fetch', fetchMock)
+        renderOptimizer()
+
+        fireEvent.click(screen.getByRole('button', { name: /Review query/i }))
+
+        expect(await screen.findByText(/Demo ·/)).toBeInTheDocument()
+        expect(fetchMock).toHaveBeenCalled()
+    })
+
     it('shows the response source instead of always claiming Gemini', async () => {
         vi.stubGlobal('fetch', vi.fn(async () => jsonResponse(analysisPayload)))
         renderOptimizer()

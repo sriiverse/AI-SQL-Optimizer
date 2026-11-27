@@ -11,15 +11,18 @@ class ConnectionManager:
         # Maps client_id to their active WebSocket connection
         self.active_connections: Dict[str, WebSocket] = {}
 
+    def connection_count(self) -> int:
+        return len(self.active_connections)
+
     async def connect(self, websocket: WebSocket, client_id: str):
         await websocket.accept()
         self.active_connections[client_id] = websocket
-        logger.info(f"Client {client_id} connected. Total connections: {len(self.active_connections)}")
+        logger.info("Agent client connected")
 
     def disconnect(self, client_id: str):
         if client_id in self.active_connections:
             del self.active_connections[client_id]
-            logger.info(f"Client {client_id} disconnected. Total connections: {len(self.active_connections)}")
+            logger.info("Agent client disconnected")
 
     async def send_execute_command(self, client_id: str, query: str) -> bool:
         """

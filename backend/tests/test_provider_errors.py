@@ -432,10 +432,33 @@ def test_exception_name_and_cause_are_not_logged(caplog):
     assert "Exception" in caplog.text
 
 
+def test_startup_does_not_load_gemini_without_an_access_token(monkeypatch, capsys):
+    from main import lifespan
+
+    monkeypatch.setenv("GEMINI_API_KEY", "synthetic-startup-value")
+    monkeypatch.delenv("PROVIDER_ACCESS_TOKEN", raising=False)
+    monkeypatch.setattr("main._gemini_model", None)
+
+    def fail(api_key=None):
+        raise AssertionError("configure must not run")
+
+    monkeypatch.setattr("main.genai.configure", fail)
+
+    async def enter():
+        async with lifespan(app):
+            return None
+
+    asyncio.run(enter())
+    printed = capsys.readouterr().out
+    assert "PROVIDER_ACCESS_TOKEN is not" in printed
+    _hidden(printed)
+
+
 def test_startup_failure_does_not_print_the_exception(monkeypatch, capsys):
     from main import lifespan
 
     monkeypatch.setenv("GEMINI_API_KEY", "synthetic-startup-value")
+    monkeypatch.setenv("PROVIDER_ACCESS_TOKEN", "synthetic-access-token")
     monkeypatch.setattr("main._gemini_model", None)
 
     def fail(api_key=None):

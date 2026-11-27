@@ -17,7 +17,7 @@ from safety_config import (
     RATE_LIMIT_WINDOW_SECONDS,
 )
 
-LIMITED_PATHS = {"/analyze", "/generate-sql"}
+LIMITED_PATHS = {"/analyze", "/generate-sql", "/agent/execute"}
 
 
 class SlidingWindowLimiter:

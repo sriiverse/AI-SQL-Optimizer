@@ -1,7 +1,8 @@
 from models import TextToSqlResponse, reported_provenance
 from provider_errors import is_quota_error, log_provider_failure
+from http_security import wrap_untrusted
 from provider_timeout import ProviderTimeout, await_provider
-from safety_config import generation_timeout_seconds
+from safety_config import MAX_PROVIDER_TEXT_CHARS, generation_timeout_seconds
 import logging
 import os
 import re
@@ -147,10 +148,9 @@ async def generate_sql_with_gemini(schema: str, question: str, dialect: str, mod
         prompt = f"""
 You are a world-class MongoDB Aggregation Pipeline Engineer with deep expertise in MongoDB 5.0+ features.
 
-Context (Collection Schema / Sample Documents):
-{schema}
+{wrap_untrusted("schema", schema)}
 
-Question: {question}
+{wrap_untrusted("question", question)}
 
 ## CRITICAL RULES — YOU MUST FOLLOW ALL OF THEM:
 
@@ -351,10 +351,9 @@ Explanation: <step-by-step explanation of each pipeline stage and design decisio
         prompt = f"""
 You are an expert {dialect} SQL Engineer with deep knowledge of query optimization and advanced SQL features.
 
-Context (Database Schema):
-{schema}
+{wrap_untrusted("schema", schema)}
 
-Question: {question}
+{wrap_untrusted("question", question)}
 
 ## CRITICAL RULES — YOU MUST FOLLOW ALL OF THEM:
 
@@ -394,7 +393,9 @@ Explanation: <step-by-step explanation of the query logic and design decisions>
             model.generate_content_async(prompt, request_options={"timeout": timeout}),
             timeout,
         )
-        text = response.text.strip()
+        text = (response.text or "").strip()
+        if len(text) > MAX_PROVIDER_TEXT_CHARS:
+            return _generation_error("The model response could not be read.")
     except ProviderTimeout:
         logger.warning("Gemini generation timed out")
         return _generation_error("AI generation timed out.")
@@ -416,7 +417,9 @@ Explanation: <step-by-step explanation of the query logic and design decisions>
                         ),
                         timeout,
                     )
-                    text = completion.choices[0].message.content.strip()
+                    text = (completion.choices[0].message.content or "").strip()
+                    if len(text) > MAX_PROVIDER_TEXT_CHARS:
+                        return _generation_error("The model response could not be read.")
                     source = "groq"
                 except ProviderTimeout:
                     logger.warning("Groq generation fallback timed out")

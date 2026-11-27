@@ -51,3 +51,9 @@ jobs:
         run: npm test -- --run
       - name: Build Project
         run: npm run build
+      - name: Reject provider secrets in the frontend source and build
+        run: |
+          if grep -R -E 'GEMINI_API_KEY|GROQ_API_KEY|PROVIDER_ACCESS_TOKEN' --exclude-dir=tests --exclude-dir=node_modules src dist; then
+            echo "Provider secrets must not appear in frontend source or the production build."
+            exit 1
+          fi

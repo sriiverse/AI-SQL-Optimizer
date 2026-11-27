@@ -21,6 +21,10 @@ DEFAULT_GENERATION_TIMEOUT_SECONDS = 45.0
 DEFAULT_RATE_LIMIT_REQUESTS = 20
 DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60.0
 DEFAULT_RATE_LIMIT_MAX_KEYS = 10_000
+DEFAULT_MAX_PROVIDER_TEXT_CHARS = 200_000
+DEFAULT_MAX_AGENT_CONNECTIONS = 8
+DEFAULT_MAX_AGENT_FRAME_BYTES = 65_536
+DEFAULT_MAX_HISTORY_LIMIT = 100
 
 
 def parse_positive_int(name: str, raw: Optional[str], default: int) -> int:
@@ -82,6 +86,40 @@ RATE_LIMIT_WINDOW_SECONDS = parse_positive_float(
 RATE_LIMIT_MAX_KEYS = parse_positive_int(
     "RATE_LIMIT_MAX_KEYS", os.environ.get("RATE_LIMIT_MAX_KEYS"), DEFAULT_RATE_LIMIT_MAX_KEYS
 )
+MAX_PROVIDER_TEXT_CHARS = parse_positive_int(
+    "MAX_PROVIDER_TEXT_CHARS",
+    os.environ.get("MAX_PROVIDER_TEXT_CHARS"),
+    DEFAULT_MAX_PROVIDER_TEXT_CHARS,
+)
+MAX_AGENT_CONNECTIONS = parse_positive_int(
+    "MAX_AGENT_CONNECTIONS",
+    os.environ.get("MAX_AGENT_CONNECTIONS"),
+    DEFAULT_MAX_AGENT_CONNECTIONS,
+)
+MAX_AGENT_FRAME_BYTES = parse_positive_int(
+    "MAX_AGENT_FRAME_BYTES",
+    os.environ.get("MAX_AGENT_FRAME_BYTES"),
+    DEFAULT_MAX_AGENT_FRAME_BYTES,
+)
+MAX_HISTORY_LIMIT = parse_positive_int(
+    "MAX_HISTORY_LIMIT", os.environ.get("MAX_HISTORY_LIMIT"), DEFAULT_MAX_HISTORY_LIMIT
+)
+
+
+_LOCAL_DEV_ORIGINS = (
+    "http://localhost:5173",
+    "http://127.0.0.1:5173",
+    "http://localhost:4173",
+    "http://127.0.0.1:4173",
+)
+
+
+def cors_allow_origins():
+    """Allowlisted browser origins. Unset is local Vite only, not *."""
+    raw = os.environ.get("CORS_ALLOWED_ORIGINS")
+    if raw is None or raw.strip() == "":
+        return list(_LOCAL_DEV_ORIGINS)
+    return [item.strip() for item in raw.split(",") if item.strip()]
 
 
 def analysis_timeout_seconds() -> float:

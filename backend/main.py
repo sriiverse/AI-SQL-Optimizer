@@ -6,7 +6,7 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 from typing import Optional
 from models import AnalyzeRequest, AnalysisResult, TextToSqlRequest, TextToSqlResponse
 from analyze import analyze_query_demo, analyze_query_with_gemini, analyze_pipeline_demo
@@ -21,7 +21,19 @@ from provider_errors import (
     log_provider_failure,
     public_provider_detail,
 )
-from safety_config import MAX_BODY_BYTES
+from http_security import (
+    DeniedPathMiddleware,
+    OriginGuardMiddleware,
+    SecurityHeadersMiddleware,
+    origin_is_allowed,
+)
+from safety_config import (
+    MAX_AGENT_CONNECTIONS,
+    MAX_AGENT_FRAME_BYTES,
+    MAX_BODY_BYTES,
+    MAX_HISTORY_LIMIT,
+    cors_allow_origins,
+)
 import logging
 import os
 from dotenv import load_dotenv
@@ -46,19 +58,22 @@ def flag_is_enabled(value: Optional[str]) -> bool:
     return value.strip().lower() in _ENABLED_VALUES
 
 
+def _token_gated_flag(env_name: str) -> bool:
+    if not flag_is_enabled(os.environ.get(env_name)):
+        return False
+    return provider_access_token() is not None
+
+
 def history_enabled() -> bool:
-    # HISTORY_ENABLED defaults to false.
-    # Do not enable this on a shared or public deployment. History is one
-    # SQLite file with no authentication and no per-user isolation. Setting
-    # this flag does not make that store safe for public use.
-    return flag_is_enabled(os.environ.get("HISTORY_ENABLED"))
+    # Off unless HISTORY_ENABLED is on AND a server access token exists.
+    # The flag alone must not open the shared SQLite store on a public host.
+    return _token_gated_flag("HISTORY_ENABLED")
 
 
 def agent_enabled() -> bool:
-    # AGENT_ENABLED defaults to false. It only turns on the existing agent
-    # channel. It is not authentication and does not make that channel safe
-    # for a public multi-user deployment.
-    return flag_is_enabled(os.environ.get("AGENT_ENABLED"))
+    # Off unless AGENT_ENABLED is on AND a server access token exists.
+    # The flag is not authentication by itself.
+    return _token_gated_flag("AGENT_ENABLED")
 
 
 def read_provider_access_token() -> Optional[str]:
@@ -117,20 +132,32 @@ async def lifespan(app: FastAPI):
     """Initialize resources on startup, clean up on shutdown."""
     global _gemini_model
     api_key = os.environ.get("GEMINI_API_KEY")
-    if api_key:
+    access_token = read_provider_access_token()
+    # Do not load the SDK with the key unless paid access is configured.
+    # A public demo that only has GEMINI_API_KEY must not bind that key.
+    if api_key and access_token:
         try:
             genai.configure(api_key=api_key)
             _gemini_model = genai.GenerativeModel("gemini-flash-latest")
             print("--- Gemini model initialized successfully at startup ---")
         except Exception:
             print("--- Gemini model failed to initialize; paid provider calls stay unavailable ---")
+    elif api_key:
+        print("--- GEMINI_API_KEY is set but PROVIDER_ACCESS_TOKEN is not; the model is not loaded and paid calls stay closed ---")
     else:
         print("--- No GEMINI_API_KEY found, running in demo mode ---")
     yield  # App runs here
     # Shutdown: nothing to clean up for the Gemini client
 
 
-app = FastAPI(title="AI SQL Optimizer", lifespan=lifespan)
+_docs_on = flag_is_enabled(os.environ.get("ENABLE_API_DOCS"))
+app = FastAPI(
+    title="AI SQL Optimizer",
+    lifespan=lifespan,
+    docs_url="/docs" if _docs_on else None,
+    redoc_url="/redoc" if _docs_on else None,
+    openapi_url="/openapi.json" if _docs_on else None,
+)
 
 
 @app.exception_handler(RequestValidationError)
@@ -151,19 +178,22 @@ def get_model():
     return _gemini_model
 
 
-# Added first so CORS stays outermost. Body size runs before the rate limit,
-# and both run before a route can call a provider.
+# Last added runs first. Denied paths and origin checks run before the body
+# is read. CORS stays outermost so browsers see the allowlist.
 app.add_middleware(RateLimitMiddleware, limiter=limiter)
 app.add_middleware(BodySizeLimitMiddleware, max_bytes=MAX_BODY_BYTES)
+app.add_middleware(OriginGuardMiddleware)
+app.add_middleware(DeniedPathMiddleware)
+app.add_middleware(SecurityHeadersMiddleware)
 
 # Browser access for the public UI. This is not authentication.
-# Credentials stay off because origins are unrestricted and the app has no cookies.
+# Credentials stay off. Unset CORS_ALLOWED_ORIGINS is local Vite only.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=cors_allow_origins(),
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
 
@@ -278,11 +308,15 @@ async def generate_sql_endpoint(
 
 
 class ExecuteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     client_id: str
     query: str
 
 
 class ExecutionResult(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     status: str
     execution_time_ms: float
     note: Optional[str] = None
@@ -297,12 +331,19 @@ async def websocket_endpoint(websocket: WebSocket, client_id: str):
     if not agent_enabled():
         # Close during CONNECTING. Do not accept the socket or register it.
         raise WebSocketException(code=1008, reason="Agent is disabled")
+    if not origin_is_allowed(websocket.headers.get("origin")):
+        raise WebSocketException(code=1008, reason="Origin is not allowed")
+    if manager.connection_count() >= MAX_AGENT_CONNECTIONS:
+        raise WebSocketException(code=1013, reason="Too many agent connections")
 
     await manager.connect(websocket, client_id)
     try:
         while True:
             # Messages from the simulated CLI. They are not database plans.
             data = await websocket.receive_text()
+            if len(data.encode("utf-8")) > MAX_AGENT_FRAME_BYTES:
+                logger.warning("Agent frame rejected as too large")
+                continue
             logger.info("Agent frame received")
 
             # Parse the execution result from CLI
@@ -384,6 +425,11 @@ async def get_history(limit: int = 50):
     """
     if not history_enabled():
         raise HTTPException(status_code=404, detail="History is disabled")
+    if limit < 1 or limit > MAX_HISTORY_LIMIT:
+        raise HTTPException(
+            status_code=400,
+            detail=f"History limit must be between 1 and {MAX_HISTORY_LIMIT}.",
+        )
 
     history = get_history_storage().get_history(limit=limit)
     return {"history": history}

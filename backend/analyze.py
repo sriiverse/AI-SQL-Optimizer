@@ -3,7 +3,8 @@ from typing import Optional
 from models import AnalysisResult, PlanNode, Suggestion, reported_provenance
 from provider_errors import is_quota_error, log_provider_failure
 from provider_timeout import ProviderTimeout, await_provider
-from safety_config import analysis_timeout_seconds
+from http_security import wrap_untrusted
+from safety_config import MAX_PROVIDER_TEXT_CHARS, analysis_timeout_seconds
 import logging
 import math
 import os
@@ -117,7 +118,7 @@ async def analyze_query_with_gemini(query: str, dialect: str, model: genai.Gener
         prompt = f"""
     You are an expert MongoDB Database Engineer. Analyze the following MongoDB query or aggregation pipeline for performance issues.
 
-    Query / Pipeline: {query}
+    {wrap_untrusted("query", query)}
 
     Provide your analysis in the following JSON format ONLY:
     {{
@@ -145,7 +146,7 @@ async def analyze_query_with_gemini(query: str, dialect: str, model: genai.Gener
         prompt = f"""
     You are an expert {dialect} Database Administrator. Analyze the following SQL query for performance issues.
     
-    Query: {query}
+    {wrap_untrusted("query", query)}
     
     Provide your analysis in the following JSON format ONLY:
     {{
@@ -181,7 +182,9 @@ async def analyze_query_with_gemini(query: str, dialect: str, model: genai.Gener
             model.generate_content_async(prompt, request_options={"timeout": timeout}),
             timeout,
         )
-        text = response.text.strip()
+        text = (response.text or "").strip()
+        if len(text) > MAX_PROVIDER_TEXT_CHARS:
+            return _analysis_error(query, "The model response could not be read.")
     except ProviderTimeout:
         logger.warning("Gemini analysis timed out")
         return _analysis_error(query, "AI analysis timed out.")
@@ -203,7 +206,9 @@ async def analyze_query_with_gemini(query: str, dialect: str, model: genai.Gener
                         ),
                         timeout,
                     )
-                    text = completion.choices[0].message.content.strip()
+                    text = (completion.choices[0].message.content or "").strip()
+                    if len(text) > MAX_PROVIDER_TEXT_CHARS:
+                        return _analysis_error(query, "The model response could not be read.")
                     source = "groq"
                 except ProviderTimeout:
                     logger.warning("Groq analysis fallback timed out")

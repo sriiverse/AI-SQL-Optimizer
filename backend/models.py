@@ -23,7 +23,7 @@ def _bounded_text(value: str, limit: int, label: str) -> str:
 
 
 class AnalyzeRequest(BaseModel):
-    model_config = ConfigDict(hide_input_in_errors=True)
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     query: str
     schema_context: Optional[str] = None
@@ -91,7 +91,7 @@ class AnalysisResult(ResultProvenance):
     explanation: str
 
 class TextToSqlRequest(BaseModel):
-    model_config = ConfigDict(hide_input_in_errors=True)
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     schema_def: str
     question: str

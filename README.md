@@ -130,7 +130,8 @@ These values are read when the backend process starts. A malformed value stops s
 *   Request body: 262,144 bytes (`MAX_BODY_BYTES`)
 *   Analysis provider deadline: 30 seconds (`ANALYSIS_TIMEOUT_SECONDS`)
 *   Generation provider deadline: 45 seconds (`GENERATION_TIMEOUT_SECONDS`)
-*   `POST /analyze` and `POST /generate-sql` share a limit of 20 requests per direct client IP per 60 seconds (`RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS`). Health checks are not counted. The limiter keeps at most 10,000 IP entries (`RATE_LIMIT_MAX_KEYS`). It lives in process memory, so it is not a shared limit across workers or instances. This deployment has no trusted proxy, and `X-Forwarded-For` is not used.
+*   Each visitor may use `POST /analyze` 5 times and `POST /generate-sql` 5 times per rolling 24 hours (`DAILY_ROUTE_LIMIT`, `DAILY_WINDOW_SECONDS`). The 6th call to that tool returns 429 with a public daily-limit message. Daily keys use the last `X-Forwarded-For` hop when present.
+*   Those routes also share a burst limit of 20 requests per socket address per 60 seconds (`RATE_LIMIT_REQUESTS`, `RATE_LIMIT_WINDOW_SECONDS`). Health checks are not counted. The limiter keeps at most 10,000 IP entries (`RATE_LIMIT_MAX_KEYS`). It lives in process memory, so it is not a shared limit across workers or instances. Burst limiting does not use `X-Forwarded-For`.
 
 Supported dialects are `postgresql`, `mysql`, `sqlite`, and `mongodb`.
 

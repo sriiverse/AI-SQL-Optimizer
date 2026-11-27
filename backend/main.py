@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 import hashlib
 import secrets
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, WebSocketException
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect, WebSocketException
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,7 +14,7 @@ from generator import generate_sql_demo, generate_sql_with_gemini, generate_mong
 from socket_manager import manager
 from history_storage import get_history_storage
 from body_limit import BodySizeLimitMiddleware
-from rate_limit import RateLimitMiddleware, limiter
+from rate_limit import DAILY_LIMIT_MESSAGE, RateLimitMiddleware, allow_daily_route, limiter
 from provider_errors import (
     SAFE_ANALYSIS_MESSAGES,
     SAFE_GENERATION_MESSAGES,
@@ -241,9 +241,11 @@ def _provider_failure_response(result, allowed: frozenset, fallback: str):
 
 
 @app.post("/analyze", response_model=AnalysisResult)
-async def analyze_query_endpoint(request: AnalyzeRequest):
+async def analyze_query_endpoint(request: AnalyzeRequest, http_request: Request):
     # Public visitors use Gemini when this process loaded a key. A missing
     # model stays on the keyword demo. CORS and rate limits still apply.
+    if not allow_daily_route(http_request.scope, "/analyze"):
+        raise HTTPException(status_code=429, detail=DAILY_LIMIT_MESSAGE)
     try:
         model = get_model()
         if model:
@@ -273,7 +275,9 @@ async def analyze_query_endpoint(request: AnalyzeRequest):
 
 
 @app.post("/generate-sql", response_model=TextToSqlResponse)
-async def generate_sql_endpoint(request: TextToSqlRequest):
+async def generate_sql_endpoint(request: TextToSqlRequest, http_request: Request):
+    if not allow_daily_route(http_request.scope, "/generate-sql"):
+        raise HTTPException(status_code=429, detail=DAILY_LIMIT_MESSAGE)
     try:
         model = get_model()
         if model:

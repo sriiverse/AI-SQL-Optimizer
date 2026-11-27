@@ -13,8 +13,10 @@ def _history_and_agent_default_off(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _reset_rate_limiter():
-    from rate_limit import limiter
+    from rate_limit import daily_limiter, limiter
 
     limiter.reset()
+    daily_limiter.reset()
     yield
     limiter.reset()
+    daily_limiter.reset()

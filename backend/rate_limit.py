@@ -12,12 +12,19 @@ from collections import deque
 from starlette.responses import JSONResponse
 
 from safety_config import (
+    DAILY_ROUTE_LIMIT,
+    DAILY_WINDOW_SECONDS,
     RATE_LIMIT_MAX_KEYS,
     RATE_LIMIT_REQUESTS,
     RATE_LIMIT_WINDOW_SECONDS,
 )
 
 LIMITED_PATHS = {"/analyze", "/generate-sql", "/agent/execute"}
+DAILY_LIMITED_PATHS = {"/analyze", "/generate-sql"}
+DAILY_LIMIT_MESSAGE = (
+    "You have reached today's free limit of 5 uses for this tool. Please try again tomorrow."
+)
+BURST_LIMIT_MESSAGE = "Rate limit exceeded. Try again later."
 
 
 class SlidingWindowLimiter:
@@ -74,6 +81,11 @@ limiter = SlidingWindowLimiter(
     RATE_LIMIT_WINDOW_SECONDS,
     RATE_LIMIT_MAX_KEYS,
 )
+daily_limiter = SlidingWindowLimiter(
+    DAILY_ROUTE_LIMIT,
+    DAILY_WINDOW_SECONDS,
+    RATE_LIMIT_MAX_KEYS,
+)
 
 
 def direct_client_ip(scope) -> str:
@@ -81,6 +93,34 @@ def direct_client_ip(scope) -> str:
     if not client or not client[0]:
         return "unknown"
     return str(client[0])
+
+
+def _header_map(scope) -> dict:
+    headers = {}
+    for key, value in scope.get("headers") or ():
+        headers[key.decode("latin-1").lower()] = value.decode("latin-1")
+    return headers
+
+
+def visitor_key(scope) -> str:
+    """Last X-Forwarded-For hop when present, else the socket peer.
+
+    Render places the connecting client at the end of that list. Extra
+    spoofed hops earlier in the header are ignored. Burst limiting still
+    uses the socket address only.
+    """
+    forwarded = _header_map(scope).get("x-forwarded-for")
+    if forwarded:
+        parts = [item.strip() for item in forwarded.split(",") if item.strip()]
+        if parts:
+            return parts[-1]
+    return direct_client_ip(scope)
+
+
+def allow_daily_route(scope, path: str) -> bool:
+    if path not in DAILY_LIMITED_PATHS:
+        return True
+    return daily_limiter.allow(f"{visitor_key(scope)}:{path}")
 
 
 class RateLimitMiddleware:
@@ -97,7 +137,7 @@ class RateLimitMiddleware:
             return
         if not self.limiter.allow(direct_client_ip(scope)):
             response = JSONResponse(
-                {"detail": "Rate limit exceeded. Try again later."},
+                {"detail": BURST_LIMIT_MESSAGE},
                 status_code=429,
             )
             await response(scope, receive, send)

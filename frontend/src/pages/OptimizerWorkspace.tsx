@@ -105,6 +105,7 @@ const SAFE_SERVER_MESSAGES = new Set([
     "AI generation failed because the primary provider was unavailable and no fallback provider is configured.",
     "Paid provider access is not authorized.",
     "Rate limit exceeded. Try again later.",
+    "You have reached today's free limit of 5 uses for this tool. Please try again tomorrow.",
     "The analysis response was incomplete.",
     "The generation response was incomplete.",
     "The server returned a response that was not valid JSON.",

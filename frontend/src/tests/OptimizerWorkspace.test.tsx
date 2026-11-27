@@ -74,6 +74,20 @@ describe('OptimizerWorkspace request handling', () => {
         expect(screen.queryByText(/Gemini AI/)).not.toBeInTheDocument()
     })
 
+    it('shows the daily limit message on a 429', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+            detail: 'You have reached today\'s free limit of 5 uses for this tool. Please try again tomorrow.',
+        }, 429)))
+        renderOptimizer()
+
+        fireEvent.click(screen.getByRole('button', { name: /Review query/i }))
+
+        expect(await screen.findByRole('alert')).toHaveTextContent(
+            "You have reached today's free limit of 5 uses for this tool. Please try again tomorrow.",
+        )
+        expect(screen.queryByText('Analysis Report')).not.toBeInTheDocument()
+    })
+
     it('shows an HTTP 500 without rendering the analysis report', async () => {
         vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({ detail: 'Analysis failed' }, 500)))
         renderOptimizer()

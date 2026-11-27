@@ -13,7 +13,7 @@ from analyze import analyze_query_with_gemini
 from body_limit import BodySizeLimitMiddleware
 from generator import generate_sql_with_gemini
 from main import app
-from rate_limit import SlidingWindowLimiter
+from rate_limit import DAILY_LIMIT_MESSAGE, SlidingWindowLimiter
 from safety_config import (
     MAX_BODY_BYTES,
     MAX_QUERY_CHARS,
@@ -448,6 +448,57 @@ def test_rate_limit_boundary_ignores_forwarded_for_and_skips_health(monkeypatch)
     for _ in range(RATE_LIMIT_REQUESTS + 5):
         assert client.get("/health").status_code == 200
         assert client.get("/ping").status_code == 200
+
+
+def test_daily_limit_is_five_per_tool_and_independent(monkeypatch):
+    calls = []
+
+    async def analyze(query, dialect, model):
+        calls.append(("analyze", query))
+        from analyze import analyze_query_demo
+
+        return analyze_query_demo(query)
+
+    async def generate(schema_def, question, dialect, model):
+        calls.append(("generate", question))
+        from generator import generate_sql_demo
+
+        return generate_sql_demo(schema_def, question)
+
+    monkeypatch.setattr("main.get_model", lambda: object())
+    monkeypatch.setattr("main.analyze_query_with_gemini", analyze)
+    monkeypatch.setattr("main.generate_sql_with_gemini", generate)
+
+    for _ in range(5):
+        analyzed = client.post("/analyze", json={"query": "SELECT 1", "dialect": "postgresql"})
+        generated = client.post(
+            "/generate-sql",
+            json={
+                "schema_def": "CREATE TABLE users (id INT)",
+                "question": "list users",
+                "dialect": "postgresql",
+            },
+        )
+        assert analyzed.status_code == 200
+        assert generated.status_code == 200
+
+    sixth_analyze = client.post("/analyze", json={"query": MARKER, "dialect": "postgresql"})
+    sixth_generate = client.post(
+        "/generate-sql",
+        json={
+            "schema_def": "CREATE TABLE users (id INT)",
+            "question": MARKER,
+            "dialect": "postgresql",
+        },
+    )
+    assert sixth_analyze.status_code == 429
+    assert sixth_generate.status_code == 429
+    assert sixth_analyze.json() == {"detail": DAILY_LIMIT_MESSAGE}
+    assert sixth_generate.json() == {"detail": DAILY_LIMIT_MESSAGE}
+    assert MARKER not in sixth_analyze.text
+    assert MARKER not in sixth_generate.text
+    assert calls.count(("analyze", "SELECT 1")) == 5
+    assert calls.count(("generate", "list users")) == 5
 
 
 def test_limiter_window_keys_and_distinct_addresses_do_not_wait():

@@ -50,7 +50,7 @@ cd AI-SQL-Optimizer
 cd backend
 pip install -r requirements.txt
 # Copy backend/.env.example to backend/.env.
-# GEMINI_API_KEY alone does not call a provider. See PROVIDER_ACCESS_TOKEN.
+# Copy backend/.env.example to backend/.env and set GEMINI_API_KEY for live Gemini.
 python main.py
 ```
 *Server runs at `http://localhost:8000`*
@@ -112,11 +112,13 @@ Both switches default to off. Only `1`, `true`, `yes`, or `on` enables one. Neit
 *   `AGENT_ENABLED`: when off, the agent WebSocket and `/agent` routes stay closed. Turning it on only enables the existing agent channel. It does not authenticate clients and does not make that channel safe for a public multi-user deployment. Leave it off until access control exists. The CLI in `cli/index.js` is a simulated timer. It does not connect to a database, run `EXPLAIN`, measure database time, or implement a login command.
 *   The history file is created only when `HISTORY_ENABLED` is on and a request reads or writes history. A disabled `GET /history` does not open the database.
 
-### Paid provider access
+### Public Gemini access
 
-`PROVIDER_ACCESS_TOKEN` is unset by default. While it is unset, `POST /analyze` and `POST /generate-sql` stay on the demo engines. They do not call Gemini or Groq, even when `GEMINI_API_KEY` or `GROQ_API_KEY` is set. The per-IP rate limit and CORS are not this control.
+`POST /analyze` and `POST /generate-sql` call Gemini when `GEMINI_API_KEY` is set on the **backend**. The browser never sends that key. If the key is missing or the model fails to load, those routes stay on the keyword demo.
 
-To turn paid calls on, set `PROVIDER_ACCESS_TOKEN` on the server to a long random secret. A caller must send `Authorization: Bearer <that secret>`. A missing or wrong token returns 403 and does not call a provider. Do not put the secret in the frontend, in Netlify, or in a `VITE_` variable. The hosted page cannot send it. If the token is set, that page receives 403 instead of a demo result. Leave the token unset when the public page should keep the free demo.
+`PROVIDER_ACCESS_TOKEN` does not gate those routes. It only gates shared history and the CLI agent. Leave it unset on the public website. Do not put provider keys or that token in the frontend, in Netlify, or in a `VITE_` variable.
+
+Gemini output is a model estimate. This API does not connect to a database or run `EXPLAIN`.
 
 ### Request limits
 
@@ -171,10 +173,7 @@ The application follows a **Hybrid Cloud Architecture**:
     cd backend
     pip install -r requirements.txt
     
-    # Optional: paid AI for a trusted client, not the public website.
-    # Create backend/.env with GEMINI_API_KEY and PROVIDER_ACCESS_TOKEN.
-    # Send Authorization: Bearer <PROVIDER_ACCESS_TOKEN>.
-    # The key alone leaves /analyze and /generate-sql on the demo path.
+    # Optional: create backend/.env with GEMINI_API_KEY for live Gemini.
     
     uvicorn main:app --reload
     ```
@@ -191,7 +190,7 @@ The application follows a **Hybrid Cloud Architecture**:
 ### Backend (Render)
 *   **Build Command:** `pip install -r requirements.txt`
 *   **Start Command:** `uvicorn main:app --host 0.0.0.0 --port $PORT`
-*   **Environment Variables:** `GEMINI_API_KEY` and `GROQ_API_KEY` stay on the server. They do not enable public paid calls. Set `PROVIDER_ACCESS_TOKEN` only for a trusted client that can send `Authorization: Bearer`. Leave that token unset on a public demo. Do not set `HISTORY_ENABLED` or `AGENT_ENABLED`.
+*   **Environment Variables:** Set `GEMINI_API_KEY` on the server so public optimizer and generator calls use Gemini. Do not put that key in Netlify. Leave `PROVIDER_ACCESS_TOKEN`, `HISTORY_ENABLED`, and `AGENT_ENABLED` unset on the public website.
 
 ### Frontend (Netlify/Vercel)
 *   **Build Command:** `npm run build`

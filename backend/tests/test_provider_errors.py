@@ -74,7 +74,6 @@ def _install_failing_groq(monkeypatch, error):
 
 
 def _allow_provider(monkeypatch, model):
-    monkeypatch.setattr("main.provider_access_token", lambda: "server-secret")
     monkeypatch.setattr("main.get_model", lambda: model)
 
 
@@ -154,31 +153,8 @@ def test_non_allowlisted_provider_text_is_replaced_at_the_endpoint(monkeypatch):
     _hidden(generated.text)
 
 
-def test_authorization_failure_stays_enforced(monkeypatch):
-    called = []
-
-    async def analyze(*args, **kwargs):
-        called.append("analyze")
-        raise AssertionError("provider called")
-
-    monkeypatch.setattr("main.provider_access_token", lambda: "server-secret")
-    monkeypatch.setattr("main.get_model", lambda: _Model(_ProviderError(GEMINI_LEAK, 403)))
-    monkeypatch.setattr("main.analyze_query_with_gemini", analyze)
-
-    response = client.post("/analyze", json=ANALYZE)
-
-    assert response.status_code == 403
-    assert response.json() == {"detail": "Paid provider access is not authorized."}
-    assert called == []
-    _hidden(response.text)
-
-
 def test_demo_mode_still_skips_the_provider(monkeypatch):
-    monkeypatch.setattr("main.provider_access_token", lambda: None)
-    monkeypatch.setattr(
-        "main.get_model",
-        lambda: (_ for _ in ()).throw(AssertionError("model loaded")),
-    )
+    monkeypatch.setattr("main.get_model", lambda: None)
 
     response = client.post("/analyze", json={"query": "SELECT * FROM users", "dialect": "postgresql"})
 
@@ -432,25 +408,35 @@ def test_exception_name_and_cause_are_not_logged(caplog):
     assert "Exception" in caplog.text
 
 
-def test_startup_does_not_load_gemini_without_an_access_token(monkeypatch, capsys):
+def test_startup_loads_gemini_when_an_api_key_is_set(monkeypatch, capsys):
     from main import lifespan
+    import main as main_mod
 
     monkeypatch.setenv("GEMINI_API_KEY", "synthetic-startup-value")
     monkeypatch.delenv("PROVIDER_ACCESS_TOKEN", raising=False)
     monkeypatch.setattr("main._gemini_model", None)
 
-    def fail(api_key=None):
-        raise AssertionError("configure must not run")
+    configured = []
 
-    monkeypatch.setattr("main.genai.configure", fail)
+    def configure(api_key=None):
+        configured.append(api_key)
+
+    class _FakeModel:
+        def __init__(self, name):
+            self.name = name
+
+    monkeypatch.setattr("main.genai.configure", configure)
+    monkeypatch.setattr("main.genai.GenerativeModel", _FakeModel)
 
     async def enter():
         async with lifespan(app):
-            return None
+            return main_mod._gemini_model
 
-    asyncio.run(enter())
+    model = asyncio.run(enter())
     printed = capsys.readouterr().out
-    assert "PROVIDER_ACCESS_TOKEN is not" in printed
+    assert configured == ["synthetic-startup-value"]
+    assert isinstance(model, _FakeModel)
+    assert "initialized successfully" in printed
     _hidden(printed)
 
 
@@ -458,7 +444,7 @@ def test_startup_failure_does_not_print_the_exception(monkeypatch, capsys):
     from main import lifespan
 
     monkeypatch.setenv("GEMINI_API_KEY", "synthetic-startup-value")
-    monkeypatch.setenv("PROVIDER_ACCESS_TOKEN", "synthetic-access-token")
+    monkeypatch.delenv("PROVIDER_ACCESS_TOKEN", raising=False)
     monkeypatch.setattr("main._gemini_model", None)
 
     def fail(api_key=None):

@@ -1,7 +1,7 @@
 from contextlib import asynccontextmanager
 import hashlib
 import secrets
-from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect, WebSocketException
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, WebSocketException
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -132,18 +132,16 @@ async def lifespan(app: FastAPI):
     """Initialize resources on startup, clean up on shutdown."""
     global _gemini_model
     api_key = os.environ.get("GEMINI_API_KEY")
-    access_token = read_provider_access_token()
-    # Do not load the SDK with the key unless paid access is configured.
-    # A public demo that only has GEMINI_API_KEY must not bind that key.
-    if api_key and access_token:
+    # The public site calls Gemini from this process. The browser never
+    # receives the key. PROVIDER_ACCESS_TOKEN still gates history and the
+    # agent, not /analyze or /generate-sql.
+    if api_key:
         try:
             genai.configure(api_key=api_key)
             _gemini_model = genai.GenerativeModel("gemini-flash-latest")
             print("--- Gemini model initialized successfully at startup ---")
         except Exception:
-            print("--- Gemini model failed to initialize; paid provider calls stay unavailable ---")
-    elif api_key:
-        print("--- GEMINI_API_KEY is set but PROVIDER_ACCESS_TOKEN is not; the model is not loaded and paid calls stay closed ---")
+            print("--- Gemini model failed to initialize; analysis stays on the demo path ---")
     else:
         print("--- No GEMINI_API_KEY found, running in demo mode ---")
     yield  # App runs here
@@ -243,15 +241,11 @@ def _provider_failure_response(result, allowed: frozenset, fallback: str):
 
 
 @app.post("/analyze", response_model=AnalysisResult)
-async def analyze_query_endpoint(
-    request: AnalyzeRequest,
-    authorization: Optional[str] = Header(default=None),
-):
-    # Paid providers run only when this process has PROVIDER_ACCESS_TOKEN and
-    # the caller presents it. CORS and the client IP are not that check.
-    access = _require_paid_provider_access(authorization)
+async def analyze_query_endpoint(request: AnalyzeRequest):
+    # Public visitors use Gemini when this process loaded a key. A missing
+    # model stays on the keyword demo. CORS and rate limits still apply.
     try:
-        model = get_model() if access == "allowed" else None
+        model = get_model()
         if model:
             raw_result = await analyze_query_with_gemini(
                 request.query, request.dialect, model
@@ -279,13 +273,9 @@ async def analyze_query_endpoint(
 
 
 @app.post("/generate-sql", response_model=TextToSqlResponse)
-async def generate_sql_endpoint(
-    request: TextToSqlRequest,
-    authorization: Optional[str] = Header(default=None),
-):
-    access = _require_paid_provider_access(authorization)
+async def generate_sql_endpoint(request: TextToSqlRequest):
     try:
-        model = get_model() if access == "allowed" else None
+        model = get_model()
         if model:
             result = await generate_sql_with_gemini(
                 request.schema_def, request.question, request.dialect, model

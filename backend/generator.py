@@ -30,8 +30,8 @@ _COMPACT_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=\s*\S+$")
 
 def _sql_token_ok(token: str) -> bool:
     """A SQL token. A path or a second bare value on an assignment is not one."""
-    core = token.strip("()[]{},;")
-    if core == "":
+    core = token.strip(",;")
+    if core == "" or re.fullmatch(r"[()[\]{}]+", core):
         return True
     if re.fullmatch(r"[=<>!+\-*/%.,;:|&]+", core):
         return True

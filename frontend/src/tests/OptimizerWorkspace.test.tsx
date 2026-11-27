@@ -218,6 +218,33 @@ describe('OptimizerWorkspace request handling', () => {
         expect(screen.queryByText('Generated Output')).not.toBeInTheDocument()
     })
 
+    it('renders a demo CTE that uses SUM and AVG', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+            query: `WITH Stats AS (
+    SELECT
+        region,
+        SUM(amount) AS total_revenue,
+        AVG(latency_ms) AS avg_latency
+    FROM orders
+    WHERE created_at >= NOW() - INTERVAL '24 hours'
+    GROUP BY region
+)
+SELECT * FROM Stats`,
+            explanation: '[Demo Mode — AI unavailable] CTE aggregating revenue and latency by region and category.',
+            analysis_source: 'demo',
+            plan_origin: 'none',
+            database_connected: false,
+            performance_measured: false,
+        })))
+        renderOptimizer('generator')
+
+        fireEvent.click(screen.getByRole('button', { name: /Generate SQL Query/i }))
+
+        expect(await screen.findByText(/Generated Output/i)).toBeInTheDocument()
+        expect(screen.getAllByText(/Demo/).length).toBeGreaterThan(0)
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    })
+
     it('still renders a successful generation and its source', async () => {
         vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
             query: 'SELECT id FROM users',

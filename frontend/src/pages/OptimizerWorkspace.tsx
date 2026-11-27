@@ -123,8 +123,8 @@ function looksLikeExtractedQuery(query: string, isMongo: boolean): boolean {
 }
 
 function sqlTokenOk(token: string): boolean {
-    const core = token.replace(/^[()[\]{},;]+|[()[\]{},;]+$/g, "")
-    if (!core) return true
+    const core = token.replace(/^[,;]+|[,;]+$/g, "")
+    if (!core || /^[()[\]{}]+$/.test(core)) return true
     if (/^[=<>!+\-*/%.,;:|&]+$/.test(core)) return true
     if (/^\d+(?:\.\d+)?$/.test(core)) return true
     if (/^\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*$/.test(core)) return true

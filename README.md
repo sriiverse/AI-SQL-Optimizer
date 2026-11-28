@@ -14,7 +14,7 @@ A query-review assistant for **PostgreSQL**, **MySQL**, **SQLite**, and **MongoD
 
 ### 🛡️ Multi-Provider API Resilience
 *   **Primary model:** Google Gemini (`gemini-flash-latest`) when paid provider access is enabled.
-*   **Quota fallback:** One Groq `llama-3.3-70b-versatile` attempt after a Gemini response that reports a quota error. A timeout does not start Groq. This does not guarantee uptime.
+*   **Quota fallback:** After Gemini 503/504/timeout/429, one Groq `openai/gpt-oss-120b` attempt (`GROQ_MODEL` can override). This does not guarantee uptime.
 *   **Demo:** Keyword checks when paid access is closed or no model is configured.
 
 ### 🧠 Elite Analytics Guardrails

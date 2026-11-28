@@ -6,6 +6,7 @@ an unlimited body, a missing timeout, or a disabled rate limit.
 
 import math
 import os
+import re
 from typing import Optional
 
 from dotenv import load_dotenv
@@ -26,8 +27,10 @@ DEFAULT_DAILY_WINDOW_SECONDS = 86_400.0
 DEFAULT_MAX_PROVIDER_TEXT_CHARS = 200_000
 DEFAULT_MAX_PROVIDER_PROMPT_CHARS = 120_000
 DEFAULT_GEMINI_RETRY_DELAY_SECONDS = 0.4
-DEFAULT_GROQ_ANALYSIS_MAX_TOKENS = 2_000
-DEFAULT_GROQ_GENERATION_MAX_TOKENS = 4_096
+DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
+DEFAULT_GROQ_ANALYSIS_MAX_TOKENS = 4_096
+DEFAULT_GROQ_GENERATION_MAX_TOKENS = 8_192
+_GROQ_MODEL_ID = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 DEFAULT_MAX_AGENT_CONNECTIONS = 8
 DEFAULT_MAX_AGENT_FRAME_BYTES = 65_536
 DEFAULT_MAX_HISTORY_LIMIT = 100
@@ -56,6 +59,16 @@ def parse_positive_float(name: str, raw: Optional[str], default: float) -> float
         raise RuntimeError(f"{name} must be a positive number") from exc
     if not math.isfinite(value) or value <= 0:
         raise RuntimeError(f"{name} must be a positive number")
+    return value
+
+
+def parse_model_id(name: str, raw: Optional[str], default: str) -> str:
+    """Return default when raw is missing or blank. Reject every other invalid value."""
+    if raw is None or raw.strip() == "":
+        return default
+    value = raw.strip()
+    if _GROQ_MODEL_ID.fullmatch(value) is None:
+        raise RuntimeError(f"{name} must be a provider model id")
     return value
 
 
@@ -166,3 +179,8 @@ def generation_timeout_seconds() -> float:
 
 def gemini_retry_delay_seconds() -> float:
     return GEMINI_RETRY_DELAY_SECONDS
+
+
+def groq_model() -> str:
+    """Fallback model id. Unset GROQ_MODEL keeps openai/gpt-oss-120b."""
+    return parse_model_id("GROQ_MODEL", os.environ.get("GROQ_MODEL"), DEFAULT_GROQ_MODEL)

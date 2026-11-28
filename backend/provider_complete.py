@@ -3,6 +3,7 @@
 import asyncio
 import logging
 import os
+import re
 import time
 from typing import Optional, Tuple
 
@@ -12,11 +13,16 @@ from safety_config import (
     MAX_PROVIDER_PROMPT_CHARS,
     MAX_PROVIDER_TEXT_CHARS,
     gemini_retry_delay_seconds,
+    groq_model,
 )
 
 logger = logging.getLogger(__name__)
 
 PROMPT_TOO_LARGE = "The request is too large to send to the model."
+_REASONING_MARKUP = re.compile(
+    r"<think>.*?</think>|<reasoning>.*?</reasoning>|<\|[^|>]+\|>",
+    re.DOTALL | re.IGNORECASE,
+)
 
 _RETRY_STATUS = frozenset({503})
 _FALLBACK_STATUS = frozenset({408, 429, 500, 502, 503, 504})
@@ -95,6 +101,24 @@ async def _gemini_once(model, prompt: str, timeout: float) -> str:
     return _bounded_text(_gemini_text(response))
 
 
+def _visible_completion_text(completion) -> str:
+    """Return the user-facing completion only. Reasoning fields are discarded."""
+    try:
+        choice = completion.choices[0]
+    except (AttributeError, IndexError, TypeError):
+        raise CompleteError("The model response could not be read.") from None
+    if getattr(choice, "finish_reason", None) == "length":
+        raise CompleteError("The model response could not be read.")
+    message = getattr(choice, "message", None)
+    content = getattr(message, "content", None) if message is not None else None
+    if not isinstance(content, str):
+        content = ""
+    text = _REASONING_MARKUP.sub("", content).strip()
+    if not text:
+        raise CompleteError("The model response could not be read.")
+    return _bounded_text(text)
+
+
 async def _groq_once(prompt: str, timeout: float, max_tokens: int, kind: str) -> str:
     groq_key = os.environ.get("GROQ_API_KEY")
     if not groq_key:
@@ -106,19 +130,27 @@ async def _groq_once(prompt: str, timeout: float, max_tokens: int, kind: str) ->
         )
     import groq
 
+    try:
+        model_id = groq_model()
+    except RuntimeError:
+        raise CompleteError(
+            _kind_phrase(kind, "failed after the fallback provider returned an error.")
+        ) from None
+
     client = groq.AsyncGroq(api_key=groq_key, timeout=timeout)
     completion = await await_provider(
         client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
+            model=model_id,
             messages=[{"role": "user", "content": prompt}],
             temperature=0.2,
-            max_tokens=max_tokens,
+            max_completion_tokens=max_tokens,
             timeout=timeout,
+            include_reasoning=False,
+            reasoning_effort="low",
         ),
         timeout,
     )
-    text = (completion.choices[0].message.content or "").strip()
-    return _bounded_text(text)
+    return _visible_completion_text(completion)
 
 
 def _kind_phrase(kind: str, suffix: str) -> str:

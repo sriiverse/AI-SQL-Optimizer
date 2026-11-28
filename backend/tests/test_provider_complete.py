@@ -6,8 +6,10 @@ from types import SimpleNamespace
 
 from analyze import analyze_query_with_gemini
 from generator import generate_sql_with_gemini
+from generator import _extract_generated
 from provider_complete import (
     CompleteError,
+    TRUNCATED_RESPONSE,
     _visible_completion_text,
     complete_with_fallback,
     prompt_size_error,
@@ -42,17 +44,24 @@ class _Gemini:
 def _install_groq(monkeypatch, content=None, error=None, hang=False, finish_reason="stop", reasoning=None):
     monkeypatch.setenv("GROQ_API_KEY", "test-key")
     creates = {"n": 0, "kwargs": None}
+    finishes = list(finish_reason) if isinstance(finish_reason, (list, tuple)) else None
+    bodies = list(content) if isinstance(content, list) else None
 
     class _Completions:
         async def create(self, **kwargs):
+            index = creates["n"]
             creates["n"] += 1
             creates["kwargs"] = kwargs
             if hang:
                 await asyncio.sleep(5)
             if error is not None:
                 raise error
-            message = SimpleNamespace(content=content, reasoning=reasoning)
-            return SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason=finish_reason)])
+            body = bodies[min(index, len(bodies) - 1)] if bodies is not None else content
+            reason = finishes[min(index, len(finishes) - 1)] if finishes is not None else finish_reason
+            message = SimpleNamespace(content=body, reasoning=reasoning)
+            choice = SimpleNamespace(message=message, finish_reason=reason)
+            usage = SimpleNamespace(completion_tokens=8, prompt_tokens=4)
+            return SimpleNamespace(choices=[choice], usage=usage)
 
     class _Groq:
         def __init__(self, api_key=None, timeout=None):
@@ -264,9 +273,9 @@ def test_groq_think_markup_is_stripped_before_extraction(monkeypatch):
     assert "do not leak" not in result.explanation
 
 
-def test_truncated_groq_completion_is_unreadable(monkeypatch):
+def test_truncated_groq_completion_is_identified(monkeypatch):
     monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
-    _install_groq(
+    creates = _install_groq(
         monkeypatch,
         content="SQL: SELECT",
         finish_reason="length",
@@ -275,8 +284,36 @@ def test_truncated_groq_completion_is_unreadable(monkeypatch):
     result = asyncio.run(
         generate_sql_with_gemini("CREATE TABLE users (id INT)", "list ids", "postgresql", model)
     )
+    assert creates["n"] == 2
     assert result.analysis_source == "error"
     assert result.query == "ERROR"
+    assert result.explanation == TRUNCATED_RESPONSE
+
+
+def test_truncated_groq_retries_once_then_succeeds(monkeypatch):
+    monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
+    creates = _install_groq(
+        monkeypatch,
+        content=["SQL: SELECT", "SQL: SELECT id FROM users\nExplanation: ids"],
+        finish_reason=["length", "stop"],
+    )
+    model = _Gemini(error=_StatusError("gateway timeout", 504))
+    result = asyncio.run(
+        generate_sql_with_gemini("CREATE TABLE users (id INT)", "list ids", "postgresql", model)
+    )
+    assert creates["n"] == 2
+    assert result.analysis_source == "groq"
+    assert result.query == "SELECT id FROM users"
+
+
+def test_empty_groq_content_is_unreadable(monkeypatch):
+    monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
+    _install_groq(monkeypatch, content="   ")
+    model = _Gemini(error=_StatusError("gateway timeout", 504))
+    result = asyncio.run(
+        generate_sql_with_gemini("CREATE TABLE users (id INT)", "list ids", "postgresql", model)
+    )
+    assert result.analysis_source == "error"
     assert result.explanation == "The model response could not be read."
 
 
@@ -366,3 +403,117 @@ def test_gemini_primary_skips_groq_when_successful(monkeypatch):
     assert creates["n"] == 0
     assert result.analysis_source == "gemini"
     assert result.query == "SELECT 1"
+
+
+COMPLEX_PG = """WITH monthly AS (
+    SELECT o.user_id, date_trunc('month', o.created_at) AS month, SUM(o.amount) AS revenue
+    FROM orders o
+    JOIN users u ON u.id = o.user_id
+    JOIN payments p ON p.order_id = o.id
+    GROUP BY o.user_id, date_trunc('month', o.created_at)
+)
+SELECT u.name, m.month, m.revenue,
+       SUM(m.revenue) OVER (PARTITION BY m.user_id ORDER BY m.month) AS running_revenue
+FROM monthly m
+JOIN users u ON u.id = m.user_id
+WHERE m.revenue > (SELECT AVG(revenue) FROM monthly)
+"""
+
+
+def test_extract_gpt_oss_introductory_prose_before_sql_label():
+    body = "Here is a PostgreSQL query that covers the report.\nSQL: SELECT id FROM users\nExplanation: ids"
+    extracted, reject = _extract_generated(body, "postgresql")
+    assert reject is None
+    assert extracted[0] == "SELECT id FROM users"
+
+
+def test_extract_sql_label_without_preamble():
+    extracted, reject = _extract_generated(
+        "SQL: SELECT id FROM users\nExplanation: ids", "postgresql"
+    )
+    assert reject is None
+    assert extracted[0] == "SELECT id FROM users"
+
+
+def test_extract_markdown_fence_with_surrounding_prose():
+    body = "Sure.\n```sql\nSELECT id FROM users\n```\nHope that helps."
+    extracted, reject = _extract_generated(body, "postgresql")
+    assert reject is None
+    assert extracted[0] == "SELECT id FROM users"
+
+
+def test_extract_plain_select():
+    extracted, reject = _extract_generated("SELECT id FROM users", "postgresql")
+    assert reject is None
+    assert extracted[0] == "SELECT id FROM users"
+
+
+def test_extract_complex_cte_joins_windows_subquery_date_trunc():
+    extracted, reject = _extract_generated("SQL:\n" + COMPLEX_PG + "\nExplanation: report", "postgresql")
+    assert reject is None
+    query = extracted[0]
+    assert "date_trunc" in query
+    assert "JOIN payments" in query
+    assert "OVER (PARTITION BY" in query
+    assert "SELECT AVG(revenue)" in query
+    assert query.lstrip().upper().startswith("WITH")
+
+
+def test_extract_old_logic_rejected_preamble_now_accepted():
+    body = "I'll write this with a CTE.\nSQL:\n" + COMPLEX_PG + "\nExplanation: cte"
+    extracted, reject = _extract_generated(body, "postgresql")
+    assert reject is None
+    assert "WITH monthly" in extracted[0]
+
+
+def test_extract_rejects_malformed_non_sql():
+    extracted, reject = _extract_generated(
+        "SQL: this is not a statement\nExplanation: nope", "postgresql"
+    )
+    assert extracted is None
+    assert reject == "invalid_query"
+
+
+def test_extract_rejects_mixed_prose_without_label_or_fence():
+    extracted, reject = _extract_generated(
+        "Here is a guess: SELECT id FROM orders", "postgresql"
+    )
+    assert extracted is None
+    assert reject == "no_statement"
+
+
+def test_gemini_504_groq_preamble_sql_succeeds(monkeypatch):
+    monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
+    body = (
+        "Here is the query you asked for.\n"
+        "SQL:\n" + COMPLEX_PG + "\n"
+        "Explanation: CTE, joins, windows, nested average."
+    )
+    _install_groq(monkeypatch, content=body)
+    model = _Gemini(error=_StatusError("gateway timeout", 504))
+    result = asyncio.run(
+        generate_sql_with_gemini(
+            "CREATE TABLE users (id INT, name TEXT); CREATE TABLE orders (user_id INT, amount NUMERIC, created_at TIMESTAMPTZ); CREATE TABLE payments (order_id INT);",
+            "monthly revenue",
+            "postgresql",
+            model,
+        )
+    )
+    assert result.analysis_source == "groq"
+    assert "date_trunc" in result.query
+    assert result.query != "ERROR"
+
+
+def test_analysis_json_with_gpt_oss_preamble(monkeypatch):
+    monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
+    payload = (
+        'Here is the analysis JSON.\n```json\n'
+        '{"execution_plan_summary": {"node_type": "Seq Scan", "cost": 1, "rows": 1},'
+        '"suggestions": [], "optimized_query": "SELECT 1", "explanation": "ok"}'
+        "\n```"
+    )
+    _install_groq(monkeypatch, content=payload)
+    model = _Gemini(error=_StatusError("gateway timeout", 504))
+    result = asyncio.run(analyze_query_with_gemini("SELECT 1", "postgresql", model))
+    assert result.analysis_source == "groq"
+    assert result.optimized_query == "SELECT 1"

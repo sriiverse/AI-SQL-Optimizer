@@ -8,6 +8,7 @@ from safety_config import GROQ_ANALYSIS_MAX_TOKENS, analysis_timeout_seconds
 import logging
 import math
 import json
+import re
 import google.generativeai as genai
 
 logger = logging.getLogger(__name__)
@@ -22,6 +23,24 @@ def _analysis_error(query: str, explanation: str) -> AnalysisResult:
         explanation=explanation,
         **reported_provenance("error", "none"),
     )
+
+
+_JSON_FENCE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL | re.IGNORECASE)
+
+
+def _parse_analysis_object(text: str):
+    """Parse analysis JSON. Ignore leading prose and a wrapping markdown fence."""
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("empty analysis text")
+    candidate = text.strip()
+    fence = _JSON_FENCE.search(candidate)
+    if fence is not None:
+        candidate = fence.group(1).strip()
+    start = candidate.find("{")
+    end = candidate.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError("analysis text had no JSON object")
+    return json.loads(candidate[start : end + 1])
 
 
 def _optional_text(value) -> Optional[str]:
@@ -179,15 +198,7 @@ async def analyze_query_with_gemini(query: str, dialect: str, model: genai.Gener
         return _analysis_error(query, exc.explanation)
 
     try:
-        # Clean up if model adds markdown formatting
-        if text.startswith("```json"):
-            text = text[7:]
-        if text.startswith("```"):
-            text = text[3:]
-        if text.endswith("```"):
-            text = text[:-3]
-
-        data = json.loads(text.strip())
+        data = _parse_analysis_object(text)
         if not isinstance(data, dict):
             raise ValueError("model response was not an object")
 

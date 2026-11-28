@@ -10,6 +10,7 @@ from typing import Optional, Tuple
 from provider_errors import log_provider_failure
 from provider_timeout import ProviderTimeout, await_provider
 from safety_config import (
+    GROQ_RETRY_MAX_TOKENS,
     MAX_PROVIDER_PROMPT_CHARS,
     MAX_PROVIDER_TEXT_CHARS,
     gemini_retry_delay_seconds,
@@ -19,6 +20,7 @@ from safety_config import (
 logger = logging.getLogger(__name__)
 
 PROMPT_TOO_LARGE = "The request is too large to send to the model."
+TRUNCATED_RESPONSE = "The model response was truncated."
 _REASONING_MARKUP = re.compile(
     r"<think>.*?</think>|<reasoning>.*?</reasoning>|<\|[^|>]+\|>",
     re.DOTALL | re.IGNORECASE,
@@ -101,19 +103,52 @@ async def _gemini_once(model, prompt: str, timeout: float) -> str:
     return _bounded_text(_gemini_text(response))
 
 
-def _visible_completion_text(completion) -> str:
-    """Return the user-facing completion only. Reasoning fields are discarded."""
+def _choice_message(completion):
     try:
-        choice = completion.choices[0]
+        return completion.choices[0], getattr(completion.choices[0], "message", None)
     except (AttributeError, IndexError, TypeError):
-        raise CompleteError("The model response could not be read.") from None
-    if getattr(choice, "finish_reason", None) == "length":
-        raise CompleteError("The model response could not be read.")
-    message = getattr(choice, "message", None)
+        return None, None
+
+
+def _completion_usage(completion) -> Optional[int]:
+    usage = getattr(completion, "usage", None)
+    tokens = getattr(usage, "completion_tokens", None)
+    return tokens if isinstance(tokens, int) else None
+
+
+def _visible_content(message) -> str:
     content = getattr(message, "content", None) if message is not None else None
     if not isinstance(content, str):
         content = ""
-    text = _REASONING_MARKUP.sub("", content).strip()
+    return _REASONING_MARKUP.sub("", content).strip()
+
+
+def _log_groq_completion(model_id: str, completion, kind: str, attempt: int) -> None:
+    choice, message = _choice_message(completion)
+    finish = getattr(choice, "finish_reason", None) if choice is not None else None
+    content = getattr(message, "content", None) if message is not None else None
+    reasoning = getattr(message, "reasoning", None) if message is not None else None
+    logger.info(
+        "groq_completion provider=groq kind=%s model=%s attempt=%s "
+        "finish_reason=%s content_present=%s reasoning_present=%s completion_tokens=%s",
+        kind,
+        model_id,
+        attempt,
+        finish if finish else "-",
+        "yes" if isinstance(content, str) and content.strip() else "no",
+        "yes" if isinstance(reasoning, str) and reasoning.strip() else "no",
+        _completion_usage(completion) if _completion_usage(completion) is not None else "-",
+    )
+
+
+def _visible_completion_text(completion) -> str:
+    """Return the user-facing completion only. Reasoning fields are discarded."""
+    choice, message = _choice_message(completion)
+    if choice is None:
+        raise CompleteError("The model response could not be read.")
+    if getattr(choice, "finish_reason", None) == "length":
+        raise CompleteError(TRUNCATED_RESPONSE)
+    text = _visible_content(message)
     if not text:
         raise CompleteError("The model response could not be read.")
     return _bounded_text(text)
@@ -138,19 +173,40 @@ async def _groq_once(prompt: str, timeout: float, max_tokens: int, kind: str) ->
         ) from None
 
     client = groq.AsyncGroq(api_key=groq_key, timeout=timeout)
-    completion = await await_provider(
-        client.chat.completions.create(
-            model=model_id,
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2,
-            max_completion_tokens=max_tokens,
-            timeout=timeout,
-            include_reasoning=False,
-            reasoning_effort="low",
-        ),
-        timeout,
-    )
-    return _visible_completion_text(completion)
+    budget = max_tokens
+    retried = False
+    attempt = 1
+    while True:
+        completion = await await_provider(
+            client.chat.completions.create(
+                model=model_id,
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2,
+                max_completion_tokens=budget,
+                timeout=timeout,
+                include_reasoning=False,
+                reasoning_effort="low",
+            ),
+            timeout,
+        )
+        _log_groq_completion(model_id, completion, kind, attempt)
+        choice, _message = _choice_message(completion)
+        finish = getattr(choice, "finish_reason", None) if choice is not None else None
+        if finish == "length" and not retried:
+            nxt = min(budget * 2, GROQ_RETRY_MAX_TOKENS)
+            if nxt > budget:
+                logger.warning(
+                    "Groq %s truncated finish_reason=length retry=1 budget=%s",
+                    kind,
+                    nxt,
+                )
+                budget = nxt
+                retried = True
+                attempt += 1
+                continue
+        if finish == "length":
+            raise CompleteError(TRUNCATED_RESPONSE)
+        return _visible_completion_text(completion)
 
 
 def _kind_phrase(kind: str, suffix: str) -> str:

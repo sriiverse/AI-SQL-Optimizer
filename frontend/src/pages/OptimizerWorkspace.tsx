@@ -99,6 +99,7 @@ const SAFE_SERVER_MESSAGES = new Set([
     "AI generation failed.",
     "AI generation timed out.",
     "The model response could not be read.",
+    "The model response was truncated.",
     "The request is too large to send to the model.",
     "AI analysis failed after the fallback provider returned an error.",
     "AI generation failed after the fallback provider returned an error.",

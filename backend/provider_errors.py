@@ -43,6 +43,7 @@ SAFE_ANALYSIS_MESSAGES = frozenset({
     "AI analysis failed after the fallback provider returned an error.",
     "AI analysis failed because the primary provider was unavailable and no fallback provider is configured.",
     "The model response could not be read.",
+    "The model response was truncated.",
     "The request is too large to send to the model.",
 })
 
@@ -52,6 +53,7 @@ SAFE_GENERATION_MESSAGES = frozenset({
     "AI generation failed after the fallback provider returned an error.",
     "AI generation failed because the primary provider was unavailable and no fallback provider is configured.",
     "The model response could not be read.",
+    "The model response was truncated.",
     "The request is too large to send to the model.",
 })
 

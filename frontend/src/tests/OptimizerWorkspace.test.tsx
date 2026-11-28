@@ -162,6 +162,19 @@ describe('OptimizerWorkspace request handling', () => {
         expect(screen.queryByText('Analysis Report')).not.toBeInTheDocument()
     })
 
+    it('shows a truncated model response as a safe 502 message', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+            detail: 'The model response was truncated.',
+        }, 502)))
+        renderOptimizer('generator')
+
+        fireEvent.click(screen.getByRole('button', { name: /Generate SQL Query/i }))
+
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('The model response was truncated.')
+        expect(screen.queryByText('Generated Output')).not.toBeInTheDocument()
+    })
+
     it('hides a provider secret returned in an HTTP error body', async () => {
         vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
             detail: '401 invalid api key gsk_FAKEGROQKEY999',

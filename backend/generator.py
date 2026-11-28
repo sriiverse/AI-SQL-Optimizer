@@ -86,8 +86,50 @@ def _explanation_lines_ok(lines) -> bool:
     return True
 
 
+_FENCE = re.compile(
+    r"```(?:js|javascript|sql|mongodb)?\s*\n(.*?)```",
+    re.DOTALL | re.IGNORECASE,
+)
+_OPEN_FENCE = re.compile(r"```(?:js|javascript|sql|mongodb)?\s*\n", re.IGNORECASE)
+_DEFAULT_EXPLANATION = "Generated based on your question and schema."
+
+
+def _cleaned_query(raw: str) -> str:
+    query = re.sub(r"```(?:js|javascript|sql|mongodb)?", "", raw, flags=re.IGNORECASE)
+    return query.replace("```", "").strip()
+
+
+def _valid_query(query: str, dialect: str) -> bool:
+    return bool(query) and _query_lines_ok(query, dialect) and _accepted_query(query, dialect)
+
+
+def _from_labeled(lines, label_at: int, dialect: str):
+    """SQL:/QUERY: body. Leading prose is ignored. The statement is still validated."""
+    query_lines = [lines[label_at].split(":", 1)[1]]
+    explanation_lines = []
+    in_explanation = False
+    for line in lines[label_at + 1:]:
+        if not in_explanation and line.strip().lower().startswith("explanation:"):
+            in_explanation = True
+            explanation_lines.append(line.split(":", 1)[1])
+            continue
+        if in_explanation:
+            explanation_lines.append(line)
+        else:
+            query_lines.append(line)
+    query = _cleaned_query("\n".join(query_lines))
+    if not _valid_query(query, dialect):
+        return None, "invalid_query"
+    if not _explanation_lines_ok(explanation_lines):
+        return None, "invalid_explanation"
+    explanation = " ".join(part.strip() for part in explanation_lines if part.strip())
+    return (query, explanation or "Query generated successfully."), None
+
+
 def _extract_generated(text: str, dialect: str):
-    """Return (query, explanation) only when the provider used one unambiguous format."""
+    """Return ((query, explanation), reject_reason). reject_reason is None on success."""
+    if not isinstance(text, str) or not text.strip():
+        return None, "empty"
     lines = text.splitlines()
     label_at = None
     for index, line in enumerate(lines):
@@ -95,46 +137,22 @@ def _extract_generated(text: str, dialect: str):
         if lowered.startswith(("sql:", "query:", "mongodb:")):
             label_at = index
             break
-
     if label_at is not None:
-        if any(line.strip() for line in lines[:label_at]):
-            return None
-        query_lines = [lines[label_at].split(":", 1)[1]]
-        explanation_lines = []
-        in_explanation = False
-        for line in lines[label_at + 1:]:
-            if not in_explanation and line.strip().lower().startswith("explanation:"):
-                in_explanation = True
-                explanation_lines.append(line.split(":", 1)[1])
-                continue
-            if in_explanation:
-                explanation_lines.append(line)
-            else:
-                query_lines.append(line)
-        query = "\n".join(query_lines)
-        query = re.sub(r"```(?:js|javascript|sql|mongodb)?", "", query, flags=re.IGNORECASE)
-        query = query.replace("```", "").strip()
-        if not _query_lines_ok(query, dialect) or not _accepted_query(query, dialect):
-            return None
-        if not _explanation_lines_ok(explanation_lines):
-            return None
-        explanation = " ".join(part.strip() for part in explanation_lines if part.strip())
-        return query, explanation or "Query generated successfully."
+        return _from_labeled(lines, label_at, dialect)
 
-    fence = re.search(
-        r"```(?:js|javascript|sql|mongodb)?\n(.*?)```",
-        text,
-        re.DOTALL | re.IGNORECASE,
-    )
-    if fence is None:
-        return None
-    outside = text[:fence.start()] + text[fence.end():]
-    if outside.strip():
-        return None
-    query = fence.group(1).strip().replace("```", "").strip()
-    if not _query_lines_ok(query, dialect) or not _accepted_query(query, dialect):
-        return None
-    return query, "Generated based on your question and schema."
+    fence = _FENCE.search(text)
+    if fence is not None:
+        query = _cleaned_query(fence.group(1))
+        if not _valid_query(query, dialect):
+            return None, "invalid_query"
+        return (query, _DEFAULT_EXPLANATION), None
+    if _OPEN_FENCE.search(text):
+        return None, "unclosed_fence"
+
+    query = text.strip()
+    if _valid_query(query, dialect):
+        return (query, _DEFAULT_EXPLANATION), None
+    return None, "no_statement"
 
 
 def _generation_error(explanation: str) -> TextToSqlResponse:
@@ -199,7 +217,14 @@ Explanation: <brief design notes>
         return _generation_error(exc.explanation)
 
     try:
-        extracted = _extract_generated(text, dialect)
+        extracted, reject = _extract_generated(text, dialect)
+        logger.info(
+            "generation_extract source=%s dialect=%s extracted=%s reject=%s",
+            source,
+            dialect,
+            "yes" if extracted is not None else "no",
+            reject or "none",
+        )
         if extracted is None:
             return _generation_error("The model response could not be read.")
         query_part, explanation = extracted

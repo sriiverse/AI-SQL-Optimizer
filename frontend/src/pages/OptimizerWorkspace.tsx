@@ -99,6 +99,7 @@ const SAFE_SERVER_MESSAGES = new Set([
     "AI generation failed.",
     "AI generation timed out.",
     "The model response could not be read.",
+    "The request is too large to send to the model.",
     "AI analysis failed after the fallback provider returned an error.",
     "AI generation failed after the fallback provider returned an error.",
     "AI analysis failed because the primary provider was unavailable and no fallback provider is configured.",
@@ -130,6 +131,9 @@ function sqlTokenOk(token: string): boolean {
     if (/^\d+(?:\.\d+)?$/.test(core)) return true
     if (/^\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*$/.test(core)) return true
     if (/^\$?[A-Za-z_][\w$]*\([^();]{0,200}\)$/.test(core)) return true
+    if (/^\$?[A-Za-z_][\w$]*\($/.test(core)) return true
+    if (/^\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*\)+$/.test(core)) return true
+    if (/^\(+\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*\)*$/.test(core)) return true
     return false
 }
 

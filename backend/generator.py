@@ -1,10 +1,9 @@
 from models import TextToSqlResponse, reported_provenance
-from provider_errors import is_quota_error, log_provider_failure
+from provider_errors import log_provider_failure
 from http_security import wrap_untrusted
-from provider_timeout import ProviderTimeout, await_provider
-from safety_config import MAX_PROVIDER_TEXT_CHARS, generation_timeout_seconds
+from provider_complete import CompleteError, complete_with_fallback
+from safety_config import GROQ_GENERATION_MAX_TOKENS, generation_timeout_seconds
 import logging
-import os
 import re
 import google.generativeai as genai
 
@@ -40,6 +39,12 @@ def _sql_token_ok(token: str) -> bool:
     if re.fullmatch(r"\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*", core):
         return True
     if re.fullmatch(r"\$?[A-Za-z_][\w$]*\([^();]{0,200}\)", core):
+        return True
+    if re.fullmatch(r"\$?[A-Za-z_][\w$]*\(", core):
+        return True
+    if re.fullmatch(r"\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*\)+", core):
+        return True
+    if re.fullmatch(r"\(+\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*\)*", core):
         return True
     return False
 
@@ -146,297 +151,52 @@ async def generate_sql_with_gemini(schema: str, question: str, dialect: str, mod
     """
     if dialect == "mongodb":
         prompt = f"""
-You are a world-class MongoDB Aggregation Pipeline Engineer with deep expertise in MongoDB 5.0+ features.
+You are a MongoDB 5.0+ aggregation engineer.
 
 {wrap_untrusted("schema", schema)}
 
 {wrap_untrusted("question", question)}
 
-## CRITICAL RULES — YOU MUST FOLLOW ALL OF THEM:
+Rules:
+- Cover every asked lookup, filter, metric, and flag. Use only fields from the schema.
+- `$graphLookup` and `$setWindowFields` are pipeline stages, never expressions. Give `$graphLookup` maxDepth.
+- Correlated `$lookup` must use `let` + `pipeline` and `$$vars`. Recompute related-document metrics inside that pipeline.
+- `$filter` always sets `as`. Guard `$divide` by zero and `$size`/`$avg` with `$ifNull`.
+- Time windows: `$match` first; use relative offsets, not `$week`. Percentiles use `$percent_rank`.
+- Implement both sides of symmetric operations. Project every computed flag.
 
-### Completeness
-1. You MUST address EVERY requirement stated in the question. Never silently omit a lookup, calculation, or filter.
-2. If the question asks for N things, your pipeline must produce all N things. Skipping even one is unacceptable.
-
-### Operator Correctness
-3. `$graphLookup` is a PIPELINE STAGE ONLY. NEVER place it inside `$map`, `$addFields`, `$project`, or any expression context. It will throw a runtime error. To traverse relationships, wrap `$graphLookup` inside a `$lookup` sub-pipeline.
-4. Use `$lookup` with `let` + `pipeline` syntax for all correlated joins — NOT simple `localField`/`foreignField` when filtering is needed inside the sub-query.
-5. Use `$setWindowFields` for ALL rolling/cumulative calculations (running totals, moving averages, rolling stddev). Requires MongoDB 5.0+.
-6. For cumulative running totals always use: `window: {{ documents: ["unbounded", "current"] }}`.
-7. For log-return volatility or stddev: use `$stdDevPop` inside `$setWindowFields` with a range window.
-
-### Self-Referencing Hierarchies
-8. To walk a self-referencing collection (e.g. parent_id → id), use `$graphLookup` as a top-level stage. Set `maxDepth` appropriately. Always include `depthField` for ordering the path.
-
-### Multiple Collections
-9. If the question references data from multiple collections, you MUST include a `$lookup` stage for EACH collection. Never assume data is already present in the root document.
-
-### Computed Fields on Related Documents (CRITICAL)
-10. If you need to filter or flag ancestor/related documents using a computed value (e.g. filtering ancestors by a calculated accuracy score), you MUST re-compute that value INSIDE the sub-pipeline or $lookup for those related documents. NEVER reference a computed field that only exists on the root document and assume it is available on joined/ancestor documents. Always compute independently per related document.
-
-### Date Filters Inside Nested Arrays
-11. When filtering embedded array elements by a date condition (e.g. audits in the last 12 months, events in the last 30 days), you MUST apply the date $match INSIDE the array element filter — not just on top-level fields. Use `$filter` on the array with BOTH a date condition AND the logic condition combined in a `$and`. Example: to find failed audits in the last 12 months, filter `audit_history` where `audited_at >= 12 months ago AND passed == false`.
-
-### Flag Projection — Never Leave Flags Unprojected
-12. Every flag computed from joined/looked-up data (e.g. reliability_score < 60, compliance_score < 70, score < threshold) MUST be explicitly included in the final `$project` stage or inside the relevant sub-document output. Never compute a flag inside a `$lookup` sub-pipeline and then fail to surface it in the final output.
-
-### Array Count Conditions (e.g. "more than N elements matching X")
-13. To identify documents where a sub-array has more than N elements matching a condition, you MUST:
-    Step A — Use `$addFields` with `$filter` to materialise the matching sub-array into a new field.
-    Step B — Use `$size` on that filtered field.
-    Step C — Use `$match` on the computed size field.
-    NEVER count inline without materialising the filtered array first into an `$addFields` stage.
-
-### Operator / Actor — Event Correlation
-14. If the question asks to correlate an actor (operator, user, trader) with events they performed (e.g. "flag operators who handled more damaged/expired events"), you MUST add a `$lookup` from the actors array/collection into the events collection, grouping by actor_id AND event_type, then join that result back. Never skip this correlation — do not just project the actor list without event data.
-
-### Time-Window Metrics
-15. When computing time-series metrics for a specific window (last 8 weeks, last 30 days, etc.), you MUST add a `$match` stage at the START of the relevant pipeline or sub-pipeline to restrict documents to only that time window BEFORE any `$group` or `$setWindowFields`. Never group across all time and assume the window is implied.
-
-### $filter — Always Define `as`, Never Use `$$this`
-16. Inside EVERY `$filter` expression, you MUST define the `as` parameter with an explicit variable name. NEVER use `$$this` as your element variable — it is not a valid iterator variable in `$filter`. Always write: `$filter: {{ input: ..., as: "elem", cond: {{ ... "$$elem.field" ... }} }}`. Using `$$this` without `as` will throw a runtime error.
-
-### Defensive Graph Traversals & Text Matching
-17. Whenever using `$graphLookup` to walk up a hierarchy (e.g. child to parent), you MUST include a `maxDepth` parameter (e.g. `maxDepth: 10`) to prevent infinite loops in cyclic data.
-18. When comparing string categories or statuses from user input against array elements, ALWAYS convert both to lowercase using `$toLower` inside the `$expr` or `$cond` to prevent case-sensitivity misses.
-
-### Percentile vs Rank — Use Correct Operator
-17. `$rank` returns an ordinal position (1, 2, 3...), NOT a percentage. It CANNOT be used to determine "top 10%". To compute a percentile-based flag:
-    - Use `$percent_rank` (MongoDB 5.0+) inside `$setWindowFields`: value will be 0.0 to 1.0.
-    - Then flag with: `$lte: ["$percent_rank_value", 0.1]` for bottom 10% or `$gte` for top 10%.
-    NEVER use `$rank` where a percentile is required.
-
-### Symmetric Operations — Always Implement Both Sides
-18. When the question references both directions of an operation (buy AND sell, inbound AND outbound, sent AND received), you MUST implement BOTH sides with separate `$lookup` or `$filter` stages. Never implement only one direction and omit the other. Both totals must appear in the final output.
-
-### Cross-Collection Duration Calculations
-19. When the question asks for average duration, elapsed time, or time-between-events that spans multiple documents or collections (e.g. average match duration from brackets.match_id → matches.started_at/ended_at), you MUST add a `$lookup` to join the related collection by ID and compute the duration as `$subtract: [ended_at, started_at]` on the joined documents. Never omit this join and leave duration uncomputed.
-
-### Stage Placement — $setWindowFields Scope
-20. `$setWindowFields` CANNOT be used inside a `$facet` branch, `$addFields`, or inside any expression like `$map` or `$let`. It IS allowed inside a `$lookup` sub-pipeline (e.g. for gap analysis) as long as it is a standalone pipeline stage.
-
-### Stage Placement — $facet Output Shape
-21. After a `$facet` stage, the output is a SINGLE document where each key contains an array of results. All subsequent stages operate on that single document, not on the original collection's documents. Never assume fields from before `$facet` are accessible as if `$facet` was not there — reference them via the facet key names.
-
-### Zero Division Guard — Always Protect $divide
-22. EVERY `$divide` expression MUST be zero-protected. Never write `$divide: [a, b]` without guarding `b`. Use:
-    `$cond: [{{ $eq: [b, 0] }}, 0, {{ $divide: [a, b] }}]`
-    OR: `$divide: [a, {{ $max: [b, 1] }}]`
-    This applies in ALL contexts: $addFields, $project, $group, $setWindowFields, sub-pipelines.
-
-### Nullable Field Guard — Always $ifNull Before $size or $avg
-23. NEVER call `$size`, `$avg`, `$sum`, or `$max` directly on a field that might be null or missing. Always wrap with `$ifNull`:
-    - `$size: {{ $ifNull: ["$array_field", []] }}`
-    - `$avg: {{ $ifNull: ["$field", 0] }}`
-    Calling `$size` on a null field throws a runtime error.
-
-### $indexOfArray Safety — Guard the -1 Return Value
-24. `$indexOfArray` returns -1 when the element is not found. If you then use that result as an index in `$arrayElemAt`, it returns the LAST element instead of null. Always guard: `$cond: [{{ $ne: [idx, -1] }}, {{ $arrayElemAt: [arr, idx] }}, null]`.
-
-### Schema Field Validation — Only Use Fields That Exist
-25. Before writing any `$lookup`, `$match`, or field access, verify that EVERY field you reference actually exists in the schema provided. NEVER invent a field (e.g. `zone_id` on `work_orders` if the schema shows only `incident_id` and `sensor_id`). If you need to join through an intermediate collection, perform a multi-hop join: A → B → C, not A → C with a nonexistent field.
-
-### Embedded Array Field Access — $unwind or Array Expressions Required
-26. A field inside an embedded array is NOT accessible as a top-level field. For example, if `subscriptions` is an array and you want to filter by `subscriptions.creator_id`, you MUST either:
-    - `$unwind: "$subscriptions"` first, then `$match`, OR
-    - Use `$filter` / `$elemMatch` inside an expression.
-    Never access `"$subscriptions.creator_id"` as a simple field path on the root document.
-
-### Defensively Guard All Possibly-Missing Fields
-27. Any schema field marked as optional or that could be null (e.g. `resolved_at`, `parent_id`, `actual_arrival`) MUST be wrapped with `$ifNull` before arithmetic or comparison. Also use `$cond` to skip null documents in averages: `$avg: {{ $cond: [{{ $ne: ["$field", null] }}, "$field", null] }}`.
-
-### Consecutive N-Day Detection — Time-Series Gap Analysis Only
-28. "Sensor/device/user offline/inactive for more than N consecutive days" CANNOT be detected using a proxy field like `last_calibrated`, `last_active`, or `updated_at`. Those fields only tell you the last update time, not a gap in a continuous time series. This rule is NON-NEGOTIABLE — even if using a proxy seems simpler, it gives wrong results.
-    The ONLY correct approach (use this exact pattern):
-    ```
-    // Step A: lookup all readings for the sensor, sorted by time
-    {{ $lookup: {{ from: "readings", let: {{ sid: "$sensor_id" }},
-      pipeline: [
-        {{ $match: {{ $expr: {{ $eq: ["$sensor_id", "$$sid"] }} }} }},
-        {{ $sort: {{ recorded_at: 1 }} }},
-        // Step B: compute gap from previous reading using $shift
-        {{ $setWindowFields: {{ sortBy: {{ recorded_at: 1 }},
-          output: {{ gap_hours: {{ $dateDiff: {{
-            startDate: {{ $shift: {{ output: "$recorded_at", by: -1 }} }},
-            endDate: "$recorded_at", unit: "hour"
-          }} }} }} }} }},
-        // Step C: find max gap
-        {{ $group: {{ _id: null, max_gap_hours: {{ $max: "$gap_hours" }} }} }}
-      ], as: "gap_analysis" }}
-    }},
-    // Step D: flag as offline if max gap > 7*24 hours
-    {{ $addFields: {{ is_offline_7d: {{ $gt: [{{ $arrayElemAt: ["$gap_analysis.max_gap_hours", 0] }}, 168] }} }} }}
-    ```
-    NEVER use last_calibrated, last_active, or any single timestamp field to infer consecutive gaps.
-
-### Cross-Timestamp Window Correlation
-29. When the question asks for data "in the X hours/days BEFORE each event" (e.g. readings in the 24h window before each incident), you MUST use a correlated `$lookup` with a time-bounded sub-pipeline:
-    ```
-    $lookup: {{
-      from: "readings",
-      let: {{ event_time: "$detected_at" }},
-      pipeline: [
-        {{ $match: {{ $expr: {{ $and: [
-          {{ $gte: ["$recorded_at", {{ $subtract: ["$$event_time", 24*3600000] }}] }},
-          {{ $lte: ["$recorded_at", "$$event_time"] }}
-        ] }} }} }}
-      ],
-      as: "pre_event_readings"
-    }}
-    ```
-    Never skip this and report "no weather context available".
-
-### Array-of-IDs Graph Traversal — $graphLookup with Array startWith
-30. When a document contains an array of related IDs (e.g. `linked_incident_ids: ["id1","id2"]`) that form a traversable graph, use `$graphLookup` with:
-    - `startWith: "$linked_incident_ids"` (pass the ARRAY directly)
-    - `connectFromField: "linked_incident_ids"`
-    - `connectToField: "incident_id"` (or `_id`)
-    NEVER put `$graphLookup` inside a `$map` or `$let` expression, as it is a pipeline STAGE, not an expression operator. If you need to run it per array element, you must `$unwind` the array first, perform `$graphLookup`, and then `$group` back.
-
-### $week Is Not a Sliding Window
-31. `$week` returns the ISO calendar week number (1–52). It CANNOT be used to compute relative windows like "last 8 weeks". Two readings 8 weeks apart may have consecutive `$week` values in the same year. For sliding time windows, compute relative week index using:
-    `$floor: {{ $divide: [{{ $subtract: ["$$NOW", "$date_field"] }}, 7*24*3600000] }}`
-    This gives 0 for current week, 1 for last week, etc. Never use `$week` for rolling window grouping.
-
-### $lookup Sub-Pipeline Variable Scope — Always Declare `let`
-32. A `$lookup` sub-pipeline runs in a SEPARATE scope and CANNOT access the outer document's fields directly. Any outer field you need inside the sub-pipeline MUST be declared in the `let` block and referenced as `$$variable_name`.
-    WRONG — this silently fails (sub-pipeline cannot see `$zone_incidents`):
-    `{{ $match: {{ $expr: {{ $in: ["$incident_id", "$zone_incidents.incident_id"] }} }} }}`
-    CORRECT — declare it in `let` first:
-    `$lookup: {{ from: "work_orders", let: {{ inc_ids: "$zone_incidents.incident_id" }}, pipeline: [{{ $match: {{ $expr: {{ $in: ["$incident_id", "$$inc_ids"] }} }} }}], as: "..." }}`
-    Always pass every outer field through `let`. This applies even when the outer field is a computed/added field from a previous stage.
-
-### Never Project Uncomputed Fields
-33. In a `$project` stage, NEVER reference a field with `fieldName: 1` unless that field was either present in the original document schema OR explicitly computed in a prior `$addFields` / `$group` / `$lookup` stage. Before writing `$project`, trace every projected field back to where it was created. If it was not created upstream, either add the computation or remove the projection.
-    WRONG: `{{ $project: {{ administrative_path: 1 }} }}` when no prior stage computed `administrative_path`.
-    CORRECT: Add `{{ $addFields: {{ administrative_path: ... }} }}` before the `$project`.
-
-### $setWindowFields Cannot Be an Expression Value
-34. `$setWindowFields` is a pipeline STAGE. It cannot be the value of a field inside `$addFields`, `$project`, or any expression. This will crash at runtime.
-    WRONG: `{{ $addFields: {{ my_field: {{ $setWindowFields: {{ ... }} }} }} }}`
-    CORRECT: Use `$setWindowFields` as a standalone pipeline stage AFTER the `$addFields` that creates the base data.
-
-### Requirement Checklist Before Output
-Before writing the pipeline, mentally verify:
-- [ ] All required collections are looked up
-- [ ] All grouping/aggregation calculations are present
-- [ ] All filtering conditions are applied (including date ranges inside nested arrays)
-- [ ] All sorting requirements are met
-- [ ] All flag fields are projected in the final output
-- [ ] No `$graphLookup` appears inside an expression (only as a pipeline stage)
-- [ ] `$setWindowFields` is never inside $facet, $addFields, or an expression (but IS allowed in $lookup)
-- [ ] Computed fields on ancestors/related docs are re-computed inside their own sub-pipeline
-- [ ] Time-series stages begin with a time-restricting $match
-- [ ] Operator/actor-event correlations have an explicit $lookup to the events collection
-- [ ] Every `$filter` has an explicit `as` parameter — no `$$this` used (even inside $map or $let)
-- [ ] Percentile flags use `$percent_rank`, NOT `$rank`
-- [ ] Both sides of symmetric operations (buy+sell, in+out) are implemented
-- [ ] Duration calculations across collections use a $lookup to get timestamps
-- [ ] Every `$divide` is zero-protected with `$cond` or `$max`
-- [ ] Every `$size`/`$avg` on a possibly-null field is wrapped with `$ifNull`
-- [ ] `$indexOfArray` results are guarded against -1
-- [ ] All join fields exist in the schema — no invented field names
-- [ ] Every outer field used inside a $lookup sub-pipeline is declared in `let` and accessed as `$$var`
-- [ ] Every field referenced in `$project` was computed in a prior stage or exists in the schema
-- [ ] Consecutive N-day detection uses time-series gap analysis, not a proxy field
-- [ ] Pre-event window correlations use a correlated time-bounded $lookup
-- [ ] Array-of-IDs graph traversal uses `$graphLookup` with array `startWith`
-- [ ] Time windows use relative offsets, not `$week`
-
-## Output Format (plain text, no markdown backticks):
-QUERY: <the complete MongoDB aggregation pipeline starting with db.collection.aggregate([...])>
-Explanation: <step-by-step explanation of each pipeline stage and design decisions>
+Output (plain text, no markdown):
+QUERY: <db.collection.aggregate([...])>
+Explanation: <brief stage notes>
 """
     else:
         prompt = f"""
-You are an expert {dialect} SQL Engineer with deep knowledge of query optimization and advanced SQL features.
+You are an expert {dialect} SQL engineer.
 
 {wrap_untrusted("schema", schema)}
 
 {wrap_untrusted("question", question)}
 
-## CRITICAL RULES — YOU MUST FOLLOW ALL OF THEM:
+Rules:
+- Answer every part of the question. Do not omit joins, filters, or calculations.
+- Use only {dialect} syntax and columns from the schema.
+- Prefer CTEs and window functions over correlated subqueries.
+- Keep cohort filters, status filters, and requested metrics in the final SELECT.
+- For sparse daily series, build a complete date spine and LEFT JOIN.
+- For an N-day forecast from a rolling average, use the latest average times N.
 
-### Completeness
-1. You MUST address EVERY part of the question. If the question asks for N things, your query must return all N things.
-2. Never silently omit a JOIN, subquery, filter, or calculation. Skipping any requirement is unacceptable.
-
-### Query Design
-3. Use CTEs (WITH clauses) for any multi-step logic to improve readability and maintainability.
-4. Use window functions (ROW_NUMBER, RANK, LAG, LEAD, SUM OVER, AVG OVER) where appropriate instead of correlated subqueries.
-5. Always apply WHERE/HAVING filters that are explicitly or implicitly required by the question.
-6. Use proper {dialect}-specific syntax only. Do not mix dialects.
-
-### Correctness & Forecasting Math
-7. Never SELECT columns that don't exist in the schema.
-8. Ensure all JOINs use correct columns and produce the expected cardinality.
-9. If the question involves ranking or top-N per group, use window functions, not subqueries where possible.
-10. To project an 'N-day' forecast based on a rolling average, select the MOST RECENT single rolling average value (e.g., `WHERE date = CURRENT_DATE` or `ORDER BY date DESC LIMIT 1`) and multiply it by N. NEVER sum 30 days of rolling averages together to project demand.
-
-### Enterprise Logic & Edge Cases
-11. **Cohort Scoping**: If the prompt defines a cohort in an early CTE (e.g. "top 5% users"), every subsequent CTE analyzing that cohort MUST explicitly filter or JOIN against the cohort CTE to prevent scope bleed.
-12. **Sparse Time-Series**: For daily rolling averages or metrics over time, you MUST generate a complete calendar series using `GENERATE_SERIES()` (or equivalent recursive CTE) and `LEFT JOIN` your data to it to safely treat days with 0 activity as exactly 0. Never let sparse dates artificially inflate rolling averages.
-13. **Projection Compliance**: If you calculate a requested metric (e.g. Highest Value Domain) in an upstream CTE, you MUST explicitly include that metric in the final `SELECT` projection.
-14. **State Persistence**: If tracking active, completed, or valid entities, you must re-apply the status `WHERE` filter every time you query that base table in a new CTE.
-
-## Output Format (plain text, no markdown backticks):
+Output (plain text, no markdown):
 SQL: <the complete {dialect} query>
-Explanation: <step-by-step explanation of the query logic and design decisions>
+Explanation: <brief design notes>
 """
 
-    text = ""
-    source = "gemini"
     timeout = generation_timeout_seconds()
     try:
-        # One async Gemini attempt. A timeout does not start the Groq fallback.
-        response = await await_provider(
-            model.generate_content_async(prompt, request_options={"timeout": timeout}),
-            timeout,
+        text, source = await complete_with_fallback(
+            prompt, model, timeout, GROQ_GENERATION_MAX_TOKENS, "generation"
         )
-        text = (response.text or "").strip()
-        if len(text) > MAX_PROVIDER_TEXT_CHARS:
-            return _generation_error("The model response could not be read.")
-    except ProviderTimeout:
-        logger.warning("Gemini generation timed out")
-        return _generation_error("AI generation timed out.")
-    except Exception as exc:
-        if is_quota_error(exc):
-            logger.warning("Gemini rate limit hit. Attempting Groq fallback.")
-            groq_key = os.environ.get("GROQ_API_KEY")
-            if groq_key:
-                try:
-                    import groq
-                    client = groq.AsyncGroq(api_key=groq_key, timeout=timeout)
-                    completion = await await_provider(
-                        client.chat.completions.create(
-                            model="llama-3.3-70b-versatile",
-                            messages=[{"role": "user", "content": prompt}],
-                            temperature=0.2,
-                            max_tokens=3000,
-                            timeout=timeout,
-                        ),
-                        timeout,
-                    )
-                    text = (completion.choices[0].message.content or "").strip()
-                    if len(text) > MAX_PROVIDER_TEXT_CHARS:
-                        return _generation_error("The model response could not be read.")
-                    source = "groq"
-                except ProviderTimeout:
-                    logger.warning("Groq generation fallback timed out")
-                    return _generation_error("AI generation timed out.")
-                except Exception as groq_exc:
-                    log_provider_failure(logger, "Groq generation fallback failed", groq_exc)
-                    return _generation_error(
-                        "AI generation failed after the fallback provider returned an error."
-                    )
-            else:
-                logger.warning("Gemini quota exceeded and GROQ_API_KEY is not set")
-                return _generation_error(
-                    "AI generation failed because the primary provider was unavailable and no fallback provider is configured."
-                )
-        else:
-            log_provider_failure(logger, "Gemini generation failed", exc)
-            return _generation_error("AI generation failed.")
+    except CompleteError as exc:
+        return _generation_error(exc.explanation)
 
     try:
         extracted = _extract_generated(text, dialect)

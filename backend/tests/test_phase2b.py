@@ -305,14 +305,19 @@ def test_invalid_content_length_is_rejected():
     assert _status(sent) == 400
 
 
-def test_analysis_timeout_returns_a_controlled_error_without_fallback(monkeypatch):
+def test_analysis_timeout_falls_back_and_times_out_on_groq(monkeypatch):
     monkeypatch.setattr("analyze.analysis_timeout_seconds", lambda: 0.05)
     monkeypatch.setenv("GROQ_API_KEY", "test-key")
     groq_calls = []
 
+    class _Completions:
+        async def create(self, **kwargs):
+            await asyncio.sleep(5)
+
     class _Groq:
         def __init__(self, api_key=None, timeout=None):
             groq_calls.append(timeout)
+            self.chat = SimpleNamespace(completions=_Completions())
 
     monkeypatch.setitem(sys.modules, "groq", SimpleNamespace(AsyncGroq=_Groq))
     seen = {}
@@ -330,7 +335,7 @@ def test_analysis_timeout_returns_a_controlled_error_without_fallback(monkeypatc
 
     assert elapsed < 2
     assert seen["options"] == {"timeout": 0.05}
-    assert groq_calls == []
+    assert groq_calls == [0.05]
     assert result.analysis_source == "error"
     assert result.plan_origin == "none"
     assert result.explanation == "AI analysis timed out."
@@ -357,7 +362,10 @@ def test_generation_timeout_returns_a_controlled_error(monkeypatch):
     assert time.monotonic() - started < 2
     assert result.analysis_source == "error"
     assert result.query == "ERROR"
-    assert result.explanation == "AI generation timed out."
+    assert result.explanation == (
+        "AI generation failed because the primary provider was unavailable "
+        "and no fallback provider is configured."
+    )
     assert "Traceback" not in result.explanation
 
 

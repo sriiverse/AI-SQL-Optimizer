@@ -346,6 +346,39 @@ def test_multiline_labeled_and_fenced_sql_still_succeeds():
     assert fenced.explanation == "Generated based on your question and schema."
 
 
+def test_complex_cte_join_window_and_date_trunc_still_succeeds():
+    body = """SQL: WITH monthly AS (
+    SELECT o.user_id, date_trunc('month', o.created_at) AS month, SUM(o.amount) AS revenue
+    FROM orders o
+    JOIN users u ON u.id = o.user_id
+    WHERE o.created_at >= NOW() - INTERVAL '1 year'
+    GROUP BY o.user_id, date_trunc('month', o.created_at)
+)
+SELECT u.name, m.month, m.revenue,
+       SUM(m.revenue) OVER (PARTITION BY m.user_id ORDER BY m.month) AS running_revenue,
+       RANK() OVER (PARTITION BY m.month ORDER BY m.revenue DESC) AS month_rank
+FROM monthly m
+JOIN users u ON u.id = m.user_id
+WHERE m.revenue > (SELECT AVG(revenue) FROM monthly m2 WHERE m2.month = m.month)
+ORDER BY m.month DESC, month_rank
+Explanation: CTE, joins, nested subquery, windows, and aggregation.
+"""
+    result = asyncio.run(
+        generate_sql_with_gemini(
+            "CREATE TABLE users (id INT, name TEXT); CREATE TABLE orders (user_id INT, amount NUMERIC, created_at TIMESTAMPTZ);",
+            "monthly revenue rank",
+            "postgresql",
+            _TextModel(body),
+        )
+    )
+    assert result.analysis_source == "gemini"
+    assert "date_trunc" in result.query
+    assert "JOIN users" in result.query
+    assert "SUM(m.revenue) OVER" in result.query
+    assert "RANK() OVER" in result.query
+    assert "SELECT AVG(revenue)" in result.query
+
+
 def test_agent_frame_and_result_note_are_not_logged(monkeypatch, caplog, capsys):
     monkeypatch.setattr("main.agent_enabled", lambda: True)
     secret = f"{FAKE_GEMINI_KEY} {FAKE_PROJECT}"

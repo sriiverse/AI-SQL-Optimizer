@@ -259,6 +259,31 @@ SELECT * FROM Stats`,
         expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     })
 
+    it('renders Groq SQL that uses date_trunc joins and windows', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
+            query: `WITH monthly AS (
+    SELECT o.user_id, date_trunc('month', o.created_at) AS month, SUM(o.amount) AS revenue
+    FROM orders o
+    JOIN users u ON u.id = o.user_id
+    GROUP BY o.user_id, date_trunc('month', o.created_at)
+)
+SELECT m.month, SUM(m.revenue) OVER (PARTITION BY m.user_id ORDER BY m.month) AS running_revenue
+FROM monthly m`,
+            explanation: 'Generated with CTE, join, date_trunc, aggregation, and a window.',
+            analysis_source: 'groq',
+            plan_origin: 'none',
+            database_connected: false,
+            performance_measured: false,
+        })))
+        renderOptimizer('generator')
+
+        fireEvent.click(screen.getByRole('button', { name: /Generate SQL Query/i }))
+
+        expect(await screen.findByText(/Generated Output/i)).toBeInTheDocument()
+        expect(screen.getByText(/Groq/)).toBeInTheDocument()
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+    })
+
     it('still renders a successful generation and its source', async () => {
         vi.stubGlobal('fetch', vi.fn(async () => jsonResponse({
             query: 'SELECT id FROM users',

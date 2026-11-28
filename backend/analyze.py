@@ -1,13 +1,12 @@
 from typing import Optional
 
 from models import AnalysisResult, PlanNode, Suggestion, reported_provenance
-from provider_errors import is_quota_error, log_provider_failure
-from provider_timeout import ProviderTimeout, await_provider
+from provider_errors import log_provider_failure
+from provider_complete import CompleteError, complete_with_fallback
 from http_security import wrap_untrusted
-from safety_config import MAX_PROVIDER_TEXT_CHARS, analysis_timeout_seconds
+from safety_config import GROQ_ANALYSIS_MAX_TOKENS, analysis_timeout_seconds
 import logging
 import math
-import os
 import json
 import google.generativeai as genai
 
@@ -171,63 +170,13 @@ async def analyze_query_with_gemini(query: str, dialect: str, model: genai.Gener
     Do not include markdown backticks around the JSON. Just return the raw JSON string.
     """
     
-    text = ""
-    source = "gemini"
     timeout = analysis_timeout_seconds()
     try:
-        # One async Gemini attempt. wait_for is the deadline, and the SDK
-        # timeout asks that same attempt to abort. A timeout is not a quota
-        # error, so it does not start the Groq fallback.
-        response = await await_provider(
-            model.generate_content_async(prompt, request_options={"timeout": timeout}),
-            timeout,
+        text, source = await complete_with_fallback(
+            prompt, model, timeout, GROQ_ANALYSIS_MAX_TOKENS, "analysis"
         )
-        text = (response.text or "").strip()
-        if len(text) > MAX_PROVIDER_TEXT_CHARS:
-            return _analysis_error(query, "The model response could not be read.")
-    except ProviderTimeout:
-        logger.warning("Gemini analysis timed out")
-        return _analysis_error(query, "AI analysis timed out.")
-    except Exception as exc:
-        if is_quota_error(exc):
-            logger.warning("Gemini rate limit hit. Attempting Groq fallback.")
-            groq_key = os.environ.get("GROQ_API_KEY")
-            if groq_key:
-                try:
-                    import groq
-                    client = groq.AsyncGroq(api_key=groq_key, timeout=timeout)
-                    completion = await await_provider(
-                        client.chat.completions.create(
-                            model="llama-3.3-70b-versatile",
-                            messages=[{"role": "user", "content": prompt}],
-                            temperature=0.2,
-                            max_tokens=2000,
-                            timeout=timeout,
-                        ),
-                        timeout,
-                    )
-                    text = (completion.choices[0].message.content or "").strip()
-                    if len(text) > MAX_PROVIDER_TEXT_CHARS:
-                        return _analysis_error(query, "The model response could not be read.")
-                    source = "groq"
-                except ProviderTimeout:
-                    logger.warning("Groq analysis fallback timed out")
-                    return _analysis_error(query, "AI analysis timed out.")
-                except Exception as groq_exc:
-                    log_provider_failure(logger, "Groq analysis fallback failed", groq_exc)
-                    return _analysis_error(
-                        query,
-                        "AI analysis failed after the fallback provider returned an error.",
-                    )
-            else:
-                logger.warning("Gemini quota exceeded and GROQ_API_KEY is not set")
-                return _analysis_error(
-                    query,
-                    "AI analysis failed because the primary provider was unavailable and no fallback provider is configured.",
-                )
-        else:
-            log_provider_failure(logger, "Gemini analysis failed", exc)
-            return _analysis_error(query, "AI analysis failed.")
+    except CompleteError as exc:
+        return _analysis_error(query, exc.explanation)
 
     try:
         # Clean up if model adds markdown formatting

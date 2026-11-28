@@ -314,4 +314,141 @@ FROM monthly m`,
         expect(screen.getByText(/Groq/)).toBeInTheDocument()
         expect(screen.queryByText(/Gemini AI/)).not.toBeInTheDocument()
     })
+
+    function generationOk(query: string, explanation: string) {
+        return jsonResponse({
+            query,
+            explanation,
+            analysis_source: 'groq',
+            plan_origin: 'none',
+            database_connected: false,
+            performance_measured: false,
+        })
+    }
+
+    async function generateAndExpectOutput(query: string, explanation: string, snippet: string) {
+        vi.stubGlobal('fetch', vi.fn(async () => generationOk(query, explanation)))
+        renderOptimizer('generator')
+        fireEvent.click(screen.getByRole('button', { name: /Generate SQL Query/i }))
+        expect(await screen.findByText(/Generated Output/i)).toBeInTheDocument()
+        expect(screen.queryByRole('alert')).not.toBeInTheDocument()
+        expect(document.body.textContent).toContain(snippet)
+        expect(document.body.textContent).toContain(explanation)
+    }
+
+    it('renders COALESCE(SUM(amount), 0)', async () => {
+        await generateAndExpectOutput(
+            'SELECT COALESCE(SUM(amount), 0) AS total FROM orders',
+            'Nested aggregate total.',
+            'COALESCE(SUM(amount), 0)',
+        )
+    })
+
+    it('renders ROUND(AVG(amount), 2)', async () => {
+        await generateAndExpectOutput(
+            'SELECT ROUND(AVG(amount), 2) AS avg_amount FROM orders',
+            'Rounded average.',
+            'ROUND(AVG(amount), 2)',
+        )
+    })
+
+    it('renders SUM(CASE WHEN ... END)', async () => {
+        await generateAndExpectOutput(
+            "SELECT SUM(CASE WHEN status = 'open' THEN amount ELSE 0 END) AS open_amount FROM orders",
+            'Conditional sum.',
+            'SUM(CASE WHEN',
+        )
+    })
+
+    it('renders created_at::date casts', async () => {
+        await generateAndExpectOutput(
+            'SELECT created_at::date AS day FROM orders',
+            'Postgres date cast.',
+            'created_at::date',
+        )
+    })
+
+    it('renders CAST(amount AS NUMERIC)', async () => {
+        await generateAndExpectOutput(
+            'SELECT CAST(amount AS NUMERIC) AS amount FROM orders',
+            'CAST expression.',
+            'CAST(amount AS NUMERIC)',
+        )
+    })
+
+    it("renders payload->>'name' JSON operators", async () => {
+        await generateAndExpectOutput(
+            "SELECT payload->>'name' AS name FROM events",
+            'JSON text operator.',
+            "payload->>'name'",
+        )
+    })
+
+    it("renders payload#>>'{profile,name}' JSON path operators", async () => {
+        await generateAndExpectOutput(
+            "SELECT payload#>>'{profile,name}' AS name FROM events",
+            'JSON path operator.',
+            "payload#>>'{profile,name}'",
+        )
+    })
+
+    it('renders CTE/window and kg/day explanations', async () => {
+        await generateAndExpectOutput(
+            `WITH monthly AS (
+    SELECT COALESCE(SUM(o.amount), 0) AS revenue
+    FROM orders o
+)
+SELECT ROUND(AVG(m.revenue) OVER (PARTITION BY 1), 2) FROM monthly m`,
+            'Uses CTE/window functions and reports kg/day.',
+            'COALESCE(SUM(o.amount), 0)',
+        )
+    })
+
+    it('does not render path traversal in a successful generation body', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => generationOk(
+            'SELECT * FROM ../etc/passwd',
+            'notes',
+        )))
+        renderOptimizer('generator')
+        fireEvent.click(screen.getByRole('button', { name: /Generate SQL Query/i }))
+        const alert = await screen.findByRole('alert')
+        expect(alert).toHaveTextContent('The request could not be completed. Try again later.')
+        expect(screen.queryByText('Generated Output')).not.toBeInTheDocument()
+        expect(screen.queryByText('../etc/passwd')).not.toBeInTheDocument()
+    })
+
+    it('does not render unbalanced parentheses', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => generationOk(
+            'SELECT (id FROM users',
+            'notes',
+        )))
+        renderOptimizer('generator')
+        fireEvent.click(screen.getByRole('button', { name: /Generate SQL Query/i }))
+        expect(await screen.findByRole('alert')).toHaveTextContent('The request could not be completed. Try again later.')
+        expect(screen.queryByText('Generated Output')).not.toBeInTheDocument()
+    })
+
+    it('does not render an invalid statement prefix', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => generationOk(
+            'this is not a statement',
+            'nope',
+        )))
+        renderOptimizer('generator')
+        fireEvent.click(screen.getByRole('button', { name: /Generate SQL Query/i }))
+        expect(await screen.findByRole('alert')).toHaveTextContent('The request could not be completed. Try again later.')
+        expect(screen.queryByText('Generated Output')).not.toBeInTheDocument()
+        expect(screen.queryByText('this is not a statement')).not.toBeInTheDocument()
+    })
+
+    it('does not render path-like or compact-assignment explanations', async () => {
+        vi.stubGlobal('fetch', vi.fn(async () => generationOk(
+            'SELECT 1',
+            'see /etc/passwd and docs/sql/guide.md and etc/passwd and n=1',
+        )))
+        renderOptimizer('generator')
+        fireEvent.click(screen.getByRole('button', { name: /Generate SQL Query/i }))
+        expect(await screen.findByRole('alert')).toHaveTextContent('The request could not be completed. Try again later.')
+        expect(screen.queryByText('Generated Output')).not.toBeInTheDocument()
+        expect(screen.queryByText('/etc/passwd')).not.toBeInTheDocument()
+    })
 })

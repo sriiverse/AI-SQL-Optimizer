@@ -33,28 +33,39 @@ def _accepted_query(query: str, dialect: str) -> bool:
 
 _QUOTED = re.compile(r"('([^'\\]|\\.)*'|\"([^\"\\]|\\.)*\"|`([^`\\]|\\.)*`)")
 _COMPACT_ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*\s*=\s*\S+$")
+_SQL_OPERATOR = re.compile(r"^[=<>!+\-*/%.,;:|&~@^#]+$")
+_SQL_SAFE_TOKEN = re.compile(r"^[A-Za-z0-9_$.:<>!=+\-*|~@^#%()[\],]+$")
+_EXPLANATION_UNIT = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+_PATH_ROOTS = frozenset({
+    "etc", "usr", "home", "var", "tmp", "proc", "dev", "opt", "bin", "sbin",
+    "windows", "users", "root", "system32",
+})
+
+
+def _sql_parens_balanced(text: str) -> bool:
+    depth = 0
+    for char in text:
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
 
 
 def _sql_token_ok(token: str) -> bool:
-    """A SQL token. A path or a second bare value on an assignment is not one."""
+    """A SQL token. Nested calls, casts, and JSON ops are allowed. Paths are not."""
     core = token.strip(",;")
     if core == "" or re.fullmatch(r"[()[\]{}]+", core):
         return True
-    if re.fullmatch(r"[=<>!+\-*/%.,;:|&]+", core):
+    if _SQL_OPERATOR.fullmatch(core):
         return True
-    if re.fullmatch(r"\d+(?:\.\d+)?", core):
-        return True
-    if re.fullmatch(r"\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*", core):
-        return True
-    if re.fullmatch(r"\$?[A-Za-z_][\w$]*\([^();]{0,200}\)", core):
-        return True
-    if re.fullmatch(r"\$?[A-Za-z_][\w$]*\(", core):
-        return True
-    if re.fullmatch(r"\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*\)+", core):
-        return True
-    if re.fullmatch(r"\(+\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*\)*", core):
-        return True
-    return False
+    if _COMPACT_ASSIGNMENT.fullmatch(core):
+        return False
+    if ".." in core or "\\" in core or "/" in core or "://" in core:
+        return False
+    return _SQL_SAFE_TOKEN.fullmatch(core) is not None
 
 
 def _query_lines_ok(query: str, dialect: str) -> bool:
@@ -76,7 +87,36 @@ def _query_lines_ok(query: str, dialect: str) -> bool:
         tokens = _QUOTED.sub(" ", stripped).split()
         if not tokens or any(not _sql_token_ok(token) for token in tokens):
             return False
-    return saw_line
+    if dialect == "mongodb":
+        return saw_line
+    return saw_line and _sql_parens_balanced(_QUOTED.sub(" ", query))
+
+
+def _explanation_token_ok(token: str) -> bool:
+    """Allow units and CTE/window wording. Reject paths, traversal, and compact assignments."""
+    bare = token.strip(".,;:()[]{}")
+    if not bare:
+        return True
+    if _COMPACT_ASSIGNMENT.fullmatch(bare):
+        return False
+    if "\\" in bare or "://" in bare or ".." in bare:
+        return False
+    if bare.startswith(("/", "~")):
+        return False
+    slashes = bare.count("/")
+    if slashes == 0:
+        return True
+    if slashes > 1:
+        return False
+    left, right = bare.split("/", 1)
+    if not left or not right:
+        return False
+    if left.lower() in _PATH_ROOTS:
+        return False
+    return (
+        _EXPLANATION_UNIT.fullmatch(left) is not None
+        and _EXPLANATION_UNIT.fullmatch(right) is not None
+    )
 
 
 def _explanation_lines_ok(lines) -> bool:
@@ -86,10 +126,7 @@ def _explanation_lines_ok(lines) -> bool:
         if not stripped:
             continue
         for token in _QUOTED.sub(" ", stripped).split():
-            bare = token.strip(".,;:()[]{}")
-            if not bare:
-                continue
-            if "/" in bare or _COMPACT_ASSIGNMENT.fullmatch(bare):
+            if not _explanation_token_ok(token):
                 return False
     return True
 

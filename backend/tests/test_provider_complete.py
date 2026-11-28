@@ -498,6 +498,148 @@ def test_extract_rejects_mixed_prose_without_label_or_fence():
     assert reject == "no_statement"
 
 
+def _labeled(sql: str, explanation: str = "notes") -> str:
+    return f"SQL:\n{sql}\nExplanation: {explanation}"
+
+
+def test_extract_nested_coalesce_sum_and_round_avg():
+    coalesce, reject = _extract_generated(
+        _labeled("SELECT COALESCE(SUM(amount), 0) AS total FROM orders"),
+        "postgresql",
+    )
+    assert reject is None
+    assert "COALESCE(SUM(amount), 0)" in coalesce[0]
+    compact, reject = _extract_generated(
+        _labeled("SELECT COALESCE(SUM(amount),0) AS total FROM orders"),
+        "postgresql",
+    )
+    assert reject is None
+    assert "COALESCE(SUM(amount),0)" in compact[0]
+    rounded, reject = _extract_generated(
+        _labeled("SELECT ROUND(AVG(amount), 2) AS avg_amount FROM orders"),
+        "postgresql",
+    )
+    assert reject is None
+    assert "ROUND(AVG(amount), 2)" in rounded[0]
+
+
+def test_extract_nested_sum_case_when():
+    extracted, reject = _extract_generated(
+        _labeled(
+            "SELECT SUM(CASE WHEN status = 'open' THEN amount ELSE 0 END) AS open_amount FROM orders"
+        ),
+        "postgresql",
+    )
+    assert reject is None
+    assert "SUM(CASE WHEN" in extracted[0]
+
+
+def test_extract_postgres_casts_and_json_operators():
+    cast_op, reject = _extract_generated(
+        _labeled("SELECT created_at::date AS day, amount::numeric FROM orders"),
+        "postgresql",
+    )
+    assert reject is None
+    assert "created_at::date" in cast_op[0]
+    cast_fn, reject = _extract_generated(
+        _labeled("SELECT CAST(amount AS NUMERIC) AS amount FROM orders"),
+        "postgresql",
+    )
+    assert reject is None
+    assert "CAST(amount AS NUMERIC)" in cast_fn[0]
+    json_ops, reject = _extract_generated(
+        _labeled(
+            "SELECT payload->>'name' AS name, payload->'meta', payload#>'{a}', payload#>>'{a,b}' FROM events"
+        ),
+        "postgresql",
+    )
+    assert reject is None
+    assert "payload->>'name'" in json_ops[0]
+    assert "payload#>>'{a,b}'" in json_ops[0]
+
+
+def test_extract_multiline_cte_and_window_with_nested_aggregates():
+    sql = """WITH monthly AS (
+    SELECT o.user_id, date_trunc('month', o.created_at) AS month,
+           COALESCE(SUM(o.amount), 0) AS revenue
+    FROM orders o
+    JOIN users u ON u.id = o.user_id
+    GROUP BY o.user_id, date_trunc('month', o.created_at)
+)
+SELECT u.name, m.month, m.revenue,
+       ROUND(AVG(m.revenue) OVER (PARTITION BY m.user_id), 2) AS avg_revenue,
+       SUM(m.revenue) OVER (PARTITION BY m.user_id ORDER BY m.month) AS running_revenue
+FROM monthly m
+JOIN users u ON u.id = m.user_id
+WHERE m.revenue > (SELECT AVG(revenue) FROM monthly)"""
+    extracted, reject = _extract_generated(_labeled(sql, "CTE/window monthly report"), "postgresql")
+    assert reject is None
+    assert extracted[0].lstrip().upper().startswith("WITH")
+    assert "COALESCE(SUM(o.amount), 0)" in extracted[0]
+    assert "ROUND(AVG(m.revenue) OVER (PARTITION BY m.user_id), 2)" in extracted[0]
+    assert extracted[1] == "CTE/window monthly report"
+
+
+def test_extract_explanation_allows_harmless_slashes():
+    extracted, reject = _extract_generated(
+        _labeled(
+            "SELECT 1",
+            "Uses CTE/window functions and reports kg/day plus a ratio of units.",
+        ),
+        "postgresql",
+    )
+    assert reject is None
+    assert "CTE/window" in extracted[1]
+    assert "kg/day" in extracted[1]
+
+
+def test_extract_rejects_unbalanced_parentheses_and_malformed_sql():
+    unbalanced, reject = _extract_generated(
+        _labeled("SELECT COALESCE(SUM(amount), 0 FROM orders"),
+        "postgresql",
+    )
+    assert unbalanced is None
+    assert reject == "invalid_query"
+    malformed, reject = _extract_generated(
+        "SQL: this is not a statement\nExplanation: nope", "postgresql"
+    )
+    assert malformed is None
+    assert reject == "invalid_query"
+
+
+def test_extract_rejects_path_like_tokens_and_compact_assignment():
+    sql_path, reject = _extract_generated(
+        _labeled("SELECT * FROM ../etc/passwd"),
+        "postgresql",
+    )
+    assert sql_path is None
+    assert reject == "invalid_query"
+    sql_assign, reject = _extract_generated(
+        "SQL: SELECT id FROM users\nkey=AIzaSYFAKEKEYFORTESTONLY000000\nExplanation: ids",
+        "postgresql",
+    )
+    assert sql_assign is None
+    assert reject == "invalid_query"
+    path_expl, reject = _extract_generated(
+        _labeled("SELECT 1", "see /etc/passwd and docs/sql/guide.md"),
+        "postgresql",
+    )
+    assert path_expl is None
+    assert reject == "invalid_explanation"
+    etc_expl, reject = _extract_generated(
+        _labeled("SELECT 1", "read etc/passwd for context"),
+        "postgresql",
+    )
+    assert etc_expl is None
+    assert reject == "invalid_explanation"
+    assign_expl, reject = _extract_generated(
+        _labeled("SELECT 1", "n=1 as a sentinel"),
+        "postgresql",
+    )
+    assert assign_expl is None
+    assert reject == "invalid_explanation"
+
+
 def test_gemini_504_groq_preamble_sql_succeeds(monkeypatch):
     monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
     body = (

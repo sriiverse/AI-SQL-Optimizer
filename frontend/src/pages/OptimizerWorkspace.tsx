@@ -125,17 +125,50 @@ function looksLikeExtractedQuery(query: string, isMongo: boolean): boolean {
     return /^(?:select|with|insert|update|delete)\b/i.test(text)
 }
 
+const PATH_ROOTS = new Set([
+    "etc", "usr", "home", "var", "tmp", "proc", "dev", "opt", "bin", "sbin",
+    "windows", "users", "root", "system32",
+])
+
+function stripQuoted(text: string): string {
+    return text.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`/g, " ")
+}
+
+function sqlParensBalanced(text: string): boolean {
+    let depth = 0
+    for (const char of text) {
+        if (char === "(") depth += 1
+        else if (char === ")") {
+            depth -= 1
+            if (depth < 0) return false
+        }
+    }
+    return depth === 0
+}
+
 function sqlTokenOk(token: string): boolean {
     const core = token.replace(/^[,;]+|[,;]+$/g, "")
     if (!core || /^[()[\]{}]+$/.test(core)) return true
-    if (/^[=<>!+\-*/%.,;:|&]+$/.test(core)) return true
-    if (/^\d+(?:\.\d+)?$/.test(core)) return true
-    if (/^\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*$/.test(core)) return true
-    if (/^\$?[A-Za-z_][\w$]*\([^();]{0,200}\)$/.test(core)) return true
-    if (/^\$?[A-Za-z_][\w$]*\($/.test(core)) return true
-    if (/^\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*\)+$/.test(core)) return true
-    if (/^\(+\$?[A-Za-z_][\w$]*(?:\.[A-Za-z_$\d]+)*\)*$/.test(core)) return true
-    return false
+    if (/^[=<>!+\-*/%.,;:|&~@^#]+$/.test(core)) return true
+    if (/^[A-Za-z_][A-Za-z0-9_]*\s*=\s*\S+$/.test(core)) return false
+    if (core.includes("..") || core.includes("\\") || core.includes("/") || core.includes("://")) return false
+    return /^[A-Za-z0-9_$.:<>!=+\-*|~@^#%()[\],]+$/.test(core)
+}
+
+function explanationTokenOk(token: string): boolean {
+    const bare = token.replace(/^[.,;:()[\]{}]+|[.,;:()[\]{}]+$/g, "")
+    if (!bare) return true
+    if (/^[A-Za-z_][A-Za-z0-9_]*\s*=\s*\S+$/.test(bare)) return false
+    if (bare.includes("\\") || bare.includes("://") || bare.includes("..")) return false
+    if (bare.startsWith("/") || bare.startsWith("~")) return false
+    const slashAt = bare.indexOf("/")
+    if (slashAt < 0) return true
+    if (bare.includes("/", slashAt + 1)) return false
+    const left = bare.slice(0, slashAt)
+    const right = bare.slice(slashAt + 1)
+    if (!left || !right) return false
+    if (PATH_ROOTS.has(left.toLowerCase())) return false
+    return /^[A-Za-z][A-Za-z0-9_-]*$/.test(left) && /^[A-Za-z][A-Za-z0-9_-]*$/.test(right)
 }
 
 function generationIsDisplayable(query: string, explanation: string, isMongo: boolean): boolean {
@@ -145,19 +178,16 @@ function generationIsDisplayable(query: string, explanation: string, isMongo: bo
         ? lines.every((line) => line.startsWith("//") || line.startsWith("db.") || /[[\]{}$]/.test(line))
         : lines.every((line) => {
             if (line.startsWith("--") || line.startsWith("/*") || line.startsWith("*") || line.startsWith("//")) return true
-            const scrubbed = line.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`/g, " ")
-            const tokens = scrubbed.split(/\s+/).filter(Boolean)
+            const tokens = stripQuoted(line).split(/\s+/).filter(Boolean)
             return tokens.length > 0 && tokens.every(sqlTokenOk)
         })
     if (!queryOk) return false
+    if (!isMongo && !sqlParensBalanced(stripQuoted(query))) return false
     for (const line of explanation.split(/\r?\n/)) {
         const stripped = line.trim()
         if (!stripped) continue
-        const scrubbed = stripped.replace(/'(?:[^'\\]|\\.)*'|"(?:[^"\\]|\\.)*"/g, " ")
-        for (const token of scrubbed.split(/\s+/)) {
-            const bare = token.replace(/^[.,;:()[\]{}]+|[.,;:()[\]{}]+$/g, "")
-            if (!bare) continue
-            if (bare.includes("/") || /^[A-Za-z_][A-Za-z0-9_]*=\S+$/.test(bare)) return false
+        for (const token of stripQuoted(stripped).split(/\s+/)) {
+            if (!explanationTokenOk(token)) return false
         }
     }
     return true

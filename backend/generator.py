@@ -1,7 +1,15 @@
 from models import TextToSqlResponse, reported_provenance
 from provider_errors import log_provider_failure
 from http_security import wrap_untrusted
-from provider_complete import CompleteError, complete_with_fallback
+from provider_complete import (
+    CompleteError,
+    SQL_EXTRACTION_FAILED,
+    SQL_VALIDATION_FAILED,
+    bind_request_id,
+    complete_with_fallback,
+    current_request_id,
+    reset_request_id,
+)
 from safety_config import GROQ_GENERATION_MAX_TOKENS, generation_timeout_seconds
 import logging
 import re
@@ -209,41 +217,59 @@ Explanation: <brief design notes>
 """
 
     timeout = generation_timeout_seconds()
+    token = bind_request_id()
     try:
-        text, source = await complete_with_fallback(
-            prompt, model, timeout, GROQ_GENERATION_MAX_TOKENS, "generation"
-        )
-    except CompleteError as exc:
-        return _generation_error(exc.explanation)
+        try:
+            text, source = await complete_with_fallback(
+                prompt, model, timeout, GROQ_GENERATION_MAX_TOKENS, "generation"
+            )
+        except CompleteError as exc:
+            return _generation_error(exc.explanation)
 
-    try:
-        extracted, reject = _extract_generated(text, dialect)
-        logger.info(
-            "generation_extract source=%s dialect=%s extracted=%s reject=%s",
-            source,
-            dialect,
-            "yes" if extracted is not None else "no",
-            reject or "none",
-        )
-        if extracted is None:
+        try:
+            extracted, reject = _extract_generated(text, dialect)
+            if extracted is None:
+                category = (
+                    SQL_VALIDATION_FAILED
+                    if reject in {"invalid_query", "invalid_explanation"}
+                    else SQL_EXTRACTION_FAILED
+                )
+                logger.info(
+                    "event=generation_extract request_id=%s source=%s dialect=%s "
+                    "extracted=no reject=%s category=%s",
+                    current_request_id(),
+                    source,
+                    dialect,
+                    reject or "none",
+                    category,
+                )
+                return _generation_error("The model response could not be read.")
+            logger.info(
+                "event=generation_extract request_id=%s source=%s dialect=%s "
+                "extracted=yes reject=none",
+                current_request_id(),
+                source,
+                dialect,
+            )
+            query_part, explanation = extracted
+
+            # Run syntax validator for MongoDB queries
+            warnings = validate_mongodb_query(query_part) if dialect == "mongodb" else []
+            if warnings:
+                warning_block = "\n\n⚠️ AUTO-DETECTED ISSUES:\n" + "\n".join(f"  • {w}" for w in warnings)
+                explanation += warning_block
+
+            return TextToSqlResponse(
+                query=query_part,
+                explanation=explanation,
+                **reported_provenance(source, "none"),
+            )
+
+        except Exception as exc:
+            log_provider_failure(logger, "Failed to parse generation response", exc)
             return _generation_error("The model response could not be read.")
-        query_part, explanation = extracted
-
-        # Run syntax validator for MongoDB queries
-        warnings = validate_mongodb_query(query_part) if dialect == "mongodb" else []
-        if warnings:
-            warning_block = "\n\n⚠️ AUTO-DETECTED ISSUES:\n" + "\n".join(f"  • {w}" for w in warnings)
-            explanation += warning_block
-
-        return TextToSqlResponse(
-            query=query_part,
-            explanation=explanation,
-            **reported_provenance(source, "none"),
-        )
-
-    except Exception as exc:
-        log_provider_failure(logger, "Failed to parse generation response", exc)
-        return _generation_error("The model response could not be read.")
+    finally:
+        reset_request_id(token)
 
 
 def validate_mongodb_query(query: str) -> list[str]:

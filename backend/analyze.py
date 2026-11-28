@@ -2,7 +2,7 @@ from typing import Optional
 
 from models import AnalysisResult, PlanNode, Suggestion, reported_provenance
 from provider_errors import log_provider_failure
-from provider_complete import CompleteError, complete_with_fallback
+from provider_complete import CompleteError, bind_request_id, complete_with_fallback, reset_request_id
 from http_security import wrap_untrusted
 from safety_config import GROQ_ANALYSIS_MAX_TOKENS, analysis_timeout_seconds
 import logging
@@ -190,39 +190,43 @@ async def analyze_query_with_gemini(query: str, dialect: str, model: genai.Gener
     """
     
     timeout = analysis_timeout_seconds()
+    token = bind_request_id()
     try:
-        text, source = await complete_with_fallback(
-            prompt, model, timeout, GROQ_ANALYSIS_MAX_TOKENS, "analysis"
-        )
-    except CompleteError as exc:
-        return _analysis_error(query, exc.explanation)
+        try:
+            text, source = await complete_with_fallback(
+                prompt, model, timeout, GROQ_ANALYSIS_MAX_TOKENS, "analysis"
+            )
+        except CompleteError as exc:
+            return _analysis_error(query, exc.explanation)
 
-    try:
-        data = _parse_analysis_object(text)
-        if not isinstance(data, dict):
-            raise ValueError("model response was not an object")
+        try:
+            data = _parse_analysis_object(text)
+            if not isinstance(data, dict):
+                raise ValueError("model response was not an object")
 
-        optimized_query = data.get("optimized_query")
-        if not isinstance(optimized_query, str) or not optimized_query.strip():
-            optimized_query = query
-        explanation = data.get("explanation")
-        if not isinstance(explanation, str) or not explanation.strip():
-            explanation = "The model did not provide an explanation."
+            optimized_query = data.get("optimized_query")
+            if not isinstance(optimized_query, str) or not optimized_query.strip():
+                optimized_query = query
+            explanation = data.get("explanation")
+            if not isinstance(explanation, str) or not explanation.strip():
+                explanation = "The model did not provide an explanation."
 
-        # A parsed model reply is an estimate. It is never an engine plan,
-        # even when cost or row count is absent.
-        return AnalysisResult(
-            original_query=query,
-            execution_plan=_plan_node_from_summary(data.get("execution_plan_summary")),
-            suggestions=_suggestions_from_payload(data.get("suggestions")),
-            optimized_query=optimized_query,
-            explanation=explanation,
-            **reported_provenance(source, "synthetic"),
-        )
-        
-    except Exception as exc:
-        log_provider_failure(logger, "Failed to parse analysis response", exc)
-        return _analysis_error(query, "The model response could not be read.")
+            # A parsed model reply is an estimate. It is never an engine plan,
+            # even when cost or row count is absent.
+            return AnalysisResult(
+                original_query=query,
+                execution_plan=_plan_node_from_summary(data.get("execution_plan_summary")),
+                suggestions=_suggestions_from_payload(data.get("suggestions")),
+                optimized_query=optimized_query,
+                explanation=explanation,
+                **reported_provenance(source, "synthetic"),
+            )
+
+        except Exception as exc:
+            log_provider_failure(logger, "Failed to parse analysis response", exc)
+            return _analysis_error(query, "The model response could not be read.")
+    finally:
+        reset_request_id(token)
 
 def analyze_query_demo(query: str) -> AnalysisResult:
     """Keyword notes for a demo. This does not produce a database plan or metrics."""

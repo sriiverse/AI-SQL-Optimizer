@@ -6,11 +6,27 @@ from types import SimpleNamespace
 
 from analyze import analyze_query_with_gemini
 from generator import generate_sql_with_gemini
+from fastapi.testclient import TestClient
+
 from generator import _extract_generated
+from main import app
 from provider_complete import (
     CompleteError,
+    EMPTY_MODEL_CONTENT,
+    OUTPUT_TRUNCATED,
+    PROVIDER_API_ERROR,
+    PROVIDER_AUTH_ERROR,
+    PROVIDER_RATE_LIMIT,
+    PROVIDER_TIMEOUT,
+    RESPONSE_CONTENT_UNREADABLE,
+    RESPONSE_TOO_LARGE,
+    SQL_EXTRACTION_FAILED,
+    SQL_VALIDATION_FAILED,
     TRUNCATED_RESPONSE,
+    _bounded_text,
+    _coerce_message_text,
     _visible_completion_text,
+    classify_provider_exc,
     complete_with_fallback,
     prompt_size_error,
     should_fallback_to_groq,
@@ -517,3 +533,228 @@ def test_analysis_json_with_gpt_oss_preamble(monkeypatch):
     result = asyncio.run(analyze_query_with_gemini("SELECT 1", "postgresql", model))
     assert result.analysis_source == "groq"
     assert result.optimized_query == "SELECT 1"
+
+
+def _request_ids(caplog_text: str, event: str):
+    found = []
+    for line in caplog_text.splitlines():
+        if f"event={event}" not in line:
+            continue
+        for part in line.split():
+            if part.startswith("request_id="):
+                found.append(part.split("=", 1)[1])
+    return found
+
+
+def test_failure_categories_are_distinct():
+    assert classify_provider_exc(_StatusError("no", 403)) == PROVIDER_AUTH_ERROR
+    assert classify_provider_exc(_StatusError("no", 429)) == PROVIDER_RATE_LIMIT
+    assert classify_provider_exc(ProviderTimeout()) == PROVIDER_TIMEOUT
+    assert classify_provider_exc(_StatusError("gateway", 504)) == PROVIDER_TIMEOUT
+    assert classify_provider_exc(_StatusError("no", 500)) == PROVIDER_API_ERROR
+    assert len({
+        PROVIDER_AUTH_ERROR,
+        PROVIDER_RATE_LIMIT,
+        PROVIDER_TIMEOUT,
+        PROVIDER_API_ERROR,
+        EMPTY_MODEL_CONTENT,
+        OUTPUT_TRUNCATED,
+        RESPONSE_CONTENT_UNREADABLE,
+        RESPONSE_TOO_LARGE,
+        SQL_EXTRACTION_FAILED,
+        SQL_VALIDATION_FAILED,
+    }) == 10
+
+
+def test_groq_content_blocks_are_joined_as_visible_text():
+    blocks = [
+        {"type": "text", "text": "SQL: SELECT id FROM users\n"},
+        SimpleNamespace(text="Explanation: ids"),
+    ]
+    assert "SELECT id FROM users" in _coerce_message_text(blocks)
+    message = SimpleNamespace(content=blocks, reasoning="hidden")
+    text = _visible_completion_text(
+        SimpleNamespace(choices=[SimpleNamespace(message=message, finish_reason="stop")])
+    )
+    assert text.startswith("SQL:")
+    assert "hidden" not in text
+
+
+def test_gemini_504_empty_groq_content_category(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
+    _install_groq(monkeypatch, content="   ")
+    model = _Gemini(error=_StatusError("gateway timeout", 504))
+    result = asyncio.run(
+        generate_sql_with_gemini("CREATE TABLE users (id INT)", "list ids", "postgresql", model)
+    )
+    assert result.analysis_source == "error"
+    assert result.explanation == "The model response could not be read."
+    assert "event=gemini_attempt_failure" in caplog.text
+    assert "event=groq_request_started" in caplog.text
+    assert "event=groq_response_has_no_visible_content" in caplog.text
+    assert EMPTY_MODEL_CONTENT in caplog.text
+    assert "test-key" not in caplog.text
+
+
+def test_gemini_504_truncated_groq_category(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
+    _install_groq(monkeypatch, content="SQL: SELECT", finish_reason="length")
+    model = _Gemini(error=_StatusError("gateway timeout", 504))
+    result = asyncio.run(
+        generate_sql_with_gemini("CREATE TABLE users (id INT)", "list ids", "postgresql", model)
+    )
+    assert result.explanation == TRUNCATED_RESPONSE
+    assert "event=groq_response_was_truncated" in caplog.text
+    assert OUTPUT_TRUNCATED in caplog.text
+
+
+def test_gemini_504_groq_api_error_category(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
+    _install_groq(monkeypatch, error=_StatusError("groq down", 500))
+    model = _Gemini(error=_StatusError("gateway timeout", 504))
+    result = asyncio.run(
+        generate_sql_with_gemini("CREATE TABLE users (id INT)", "list ids", "postgresql", model)
+    )
+    assert "fallback provider returned an error" in result.explanation
+    assert "event=groq_api_request_failed" in caplog.text
+    assert PROVIDER_API_ERROR in caplog.text
+    assert "groq down" not in caplog.text
+
+
+def test_sql_extraction_and_validation_categories(caplog):
+    caplog.set_level(logging.INFO)
+    mixed = asyncio.run(
+        generate_sql_with_gemini(
+            "CREATE TABLE users (id INT)",
+            "list ids",
+            "postgresql",
+            _Gemini(text="Here is a guess: SELECT id FROM orders"),
+        )
+    )
+    assert mixed.analysis_source == "error"
+    assert SQL_EXTRACTION_FAILED in caplog.text
+    caplog.clear()
+    bad = asyncio.run(
+        generate_sql_with_gemini(
+            "CREATE TABLE users (id INT)",
+            "list ids",
+            "postgresql",
+            _Gemini(text="SQL: this is not a statement\nExplanation: nope"),
+        )
+    )
+    assert bad.analysis_source == "error"
+    assert SQL_VALIDATION_FAILED in caplog.text
+
+
+def test_generate_sql_endpoint_504_then_groq_is_http_200(monkeypatch):
+    monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
+    _install_groq(monkeypatch, content="SQL: SELECT id FROM users\nExplanation: ids")
+    model = _Gemini(error=_StatusError("gateway timeout", 504))
+    monkeypatch.setattr("main.get_model", lambda: model)
+    response = TestClient(app).post(
+        "/generate-sql",
+        json={
+            "schema_def": "CREATE TABLE users (id INT)",
+            "question": "list ids",
+            "dialect": "postgresql",
+        },
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["analysis_source"] == "groq"
+    assert "SELECT id FROM users" in body["query"]
+
+
+def test_generate_sql_endpoint_empty_groq_is_http_502(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
+    _install_groq(monkeypatch, content="")
+    model = _Gemini(error=_StatusError("gateway timeout", 504))
+    monkeypatch.setattr("main.get_model", lambda: model)
+    response = TestClient(app).post(
+        "/generate-sql",
+        json={
+            "schema_def": "CREATE TABLE users (id INT)",
+            "question": "list ids",
+            "dialect": "postgresql",
+        },
+    )
+    assert response.status_code == 502
+    assert response.json()["detail"] == "The model response could not be read."
+    assert EMPTY_MODEL_CONTENT in caplog.text
+
+
+def test_groq_success_and_sql_extract_failure_share_request_id(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
+    _install_groq(monkeypatch, content="Here is a guess: SELECT id FROM orders")
+    model = _Gemini(error=_StatusError("gateway timeout", 504))
+    result = asyncio.run(
+        generate_sql_with_gemini("CREATE TABLE users (id INT)", "list ids", "postgresql", model)
+    )
+    assert result.analysis_source == "error"
+    groq_ids = _request_ids(caplog.text, "groq_api_request_succeeded")
+    extract_ids = _request_ids(caplog.text, "generation_extract")
+    assert groq_ids and extract_ids
+    assert groq_ids[0] == extract_ids[0]
+    assert groq_ids[0] != "-"
+    assert "request_id" not in result.model_dump_json()
+
+
+def test_oversized_content_is_not_empty_category(monkeypatch):
+    monkeypatch.setattr("provider_complete.MAX_PROVIDER_TEXT_CHARS", 8)
+    try:
+        _bounded_text("0123456789")
+        assert False
+    except CompleteError as exc:
+        assert exc.category == RESPONSE_TOO_LARGE
+        assert exc.explanation == "The model response could not be read."
+
+
+def test_unreadable_gemini_text_logs_unreadable_category(caplog):
+    caplog.set_level(logging.INFO)
+
+    class _Broken:
+        @property
+        def text(self):
+            raise RuntimeError("blocked")
+
+    class _Model:
+        async def generate_content_async(self, prompt, request_options=None):
+            return _Broken()
+
+    result = asyncio.run(
+        generate_sql_with_gemini("CREATE TABLE users (id INT)", "list ids", "postgresql", _Model())
+    )
+    assert result.analysis_source == "error"
+    assert RESPONSE_CONTENT_UNREADABLE in caplog.text
+    assert EMPTY_MODEL_CONTENT not in caplog.text
+    assert "blocked" not in caplog.text
+
+
+def test_empty_groq_content_stays_empty_category(monkeypatch, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr("provider_complete.gemini_retry_delay_seconds", lambda: 0)
+    _install_groq(monkeypatch, content="")
+    model = _Gemini(error=_StatusError("gateway timeout", 504))
+    asyncio.run(
+        generate_sql_with_gemini("CREATE TABLE users (id INT)", "list ids", "postgresql", model)
+    )
+    assert EMPTY_MODEL_CONTENT in caplog.text
+    assert RESPONSE_TOO_LARGE not in caplog.text
+
+
+def test_classify_http_504_as_timeout():
+    assert classify_provider_exc(_StatusError("gateway", 504)) == PROVIDER_TIMEOUT
+
+
+def test_classify_quota_without_status_conservatively():
+    assert classify_provider_exc(RuntimeError("429 quota exceeded")) == PROVIDER_RATE_LIMIT
+    assert classify_provider_exc(RuntimeError("resource_exhausted")) == PROVIDER_RATE_LIMIT
+    assert classify_provider_exc(RuntimeError("rate limit hit")) == PROVIDER_RATE_LIMIT
+    assert classify_provider_exc(RuntimeError("monthly quota plan description")) == PROVIDER_API_ERROR
+    assert should_fallback_to_groq(RuntimeError("429 quota exceeded")) is True
+    assert should_fallback_to_groq(_StatusError("gateway", 504)) is True

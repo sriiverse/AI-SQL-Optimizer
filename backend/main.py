@@ -34,6 +34,7 @@ from safety_config import (
     MAX_HISTORY_LIMIT,
     cors_allow_origins,
 )
+from app_logging import configure_app_logging
 import logging
 import os
 from dotenv import load_dotenv
@@ -131,6 +132,7 @@ _gemini_model = None
 async def lifespan(app: FastAPI):
     """Initialize resources on startup, clean up on shutdown."""
     global _gemini_model
+    configure_app_logging()
     api_key = os.environ.get("GEMINI_API_KEY")
     # The public site calls Gemini from this process. The browser never
     # receives the key. PROVIDER_ACCESS_TOKEN still gates history and the
